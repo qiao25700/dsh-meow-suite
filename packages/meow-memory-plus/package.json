@@ -48,8 +48,7 @@
   },
   "scripts": {
     "build": "node build.mjs",
-    "test": "node tests/smoke.mjs",
-    "prepack": "npm run build"
+    "test": "node tests/smoke.mjs"
   },
   "peerDependencies": {
     "@deepseek-ai/schemastery": "^3.18.1",
