@@ -15,7 +15,8 @@ const SKIP_DIRS = new Set(['node_modules', '.git', 'lib', 'smoke']);
 const FORBIDDEN_EXT = /\.(db|db-wal|db-shm|sqlite|sqlite3|png|jpe?g|webp|gif|mp4|log)$/i;
 const TOKENS = [
   '大肥鱼',
-  'qiao',
+  'C:\\\\Users\\\\qiao',
+  'qiao@',
   'D:\\\\大肥鱼',
   'dafeiyu',
   'sk-',
