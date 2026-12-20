@@ -16,7 +16,8 @@ if (!repoArg || !/^[\w.-]+\/[\w.-]+$/.test(repoArg)) {
   process.exit(1);
 }
 
-const commit = execFileSync('git', ['-C', ROOT, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+// 允许显式指定发布提交（通过 GitHub API 发布时本地 HEAD 与远端 SHA 不同）
+const commit = (process.argv[3] ?? process.env.GITHUB_COMMIT ?? execFileSync('git', ['-C', ROOT, 'rev-parse', 'HEAD'], { encoding: 'utf8' })).trim();
 const repoUrl = `https://github.com/${repoArg}`;
 const packages = [
   {

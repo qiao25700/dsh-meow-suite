@@ -50,9 +50,9 @@
         "zh": "七层跨会话记忆：首轮快照注入、每消息关键词命中、有效期窗口、过期记忆与写入三分类，带梦境整理。",
         "en": "Seven-layer cross-session memory with snapshot injection, keyword hits, validity windows, expiring memories and write triage."
       },
-      "author": "example",
+      "author": "qiao25700",
       "repository": {
-        "url": "https://github.com/example/dsh-meow-suite",
+        "url": "https://github.com/qiao25700/dsh-meow-suite",
         "directory": "packages/meow-memory-plus"
       },
       "metadata": {
@@ -82,11 +82,11 @@
       "versions": [
         {
           "version": "0.1.0",
-          "publishTimestamp": 1797779757,
+          "publishTimestamp": 1797781560,
           "source": {
             "type": "git",
-            "url": "https://github.com/example/dsh-meow-suite",
-            "commit": "0cea8ed488c94327dd51d88e118e66d1cb991e27",
+            "url": "https://github.com/qiao25700/dsh-meow-suite",
+            "commit": "3df208161cdb9172f0e48992ec02c4ea1b69c0e7",
             "path": "packages/meow-memory-plus"
           },
           "engines": {}
@@ -103,9 +103,9 @@
         "zh": "把 meow-memory 记忆库画成星图：层级成星系、项目成星座、更新越近越亮，支持全库搜索。",
         "en": "Renders a meow-memory database as a star map: layers become galaxies, projects constellations, recent memories glow."
       },
-      "author": "example",
+      "author": "qiao25700",
       "repository": {
-        "url": "https://github.com/example/dsh-meow-suite",
+        "url": "https://github.com/qiao25700/dsh-meow-suite",
         "directory": "packages/meow-starmap"
       },
       "metadata": {
@@ -130,11 +130,11 @@
       "versions": [
         {
           "version": "0.1.0",
-          "publishTimestamp": 1797779757,
+          "publishTimestamp": 1797781560,
           "source": {
             "type": "git",
-            "url": "https://github.com/example/dsh-meow-suite",
-            "commit": "0cea8ed488c94327dd51d88e118e66d1cb991e27",
+            "url": "https://github.com/qiao25700/dsh-meow-suite",
+            "commit": "3df208161cdb9172f0e48992ec02c4ea1b69c0e7",
             "path": "packages/meow-starmap"
           },
           "engines": {}
