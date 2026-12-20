@@ -1,0 +1,55 @@
+{
+  "name": "meow-starmap",
+  "version": "0.1.0",
+  "description": "Star-map visualisation for meow-memory databases inside DeepSeek Harness: memories grouped into galaxies by layer and project.",
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "memory",
+    "starmap",
+    "star-map",
+    "visualisation",
+    "galaxy",
+    "constellation",
+    "sqlite",
+    "记忆",
+    "星图",
+    "星座",
+    "记忆可视化",
+    "记忆库",
+    "数据可视化"
+  ],
+  "icon": "icon.svg",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale",
+    "assets",
+    "icon.svg",
+    "docs"
+  ],
+  "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-locale"
+      ]
+    }
+  }
+}

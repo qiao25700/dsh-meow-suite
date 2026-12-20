@@ -1,0 +1,68 @@
+# meow-memory-plus
+
+给 [DeepSeek Harness](https://github.com/deepseek-ai/dsh)（下称 DSH）用的跨会话项目记忆插件，在上游基础上补了
+双时间戳历史、检索准入和写入去重。
+
+这是 **[meow-memory](https://github.com/Phant0Meow/dsh-meow-memory) 0.35.0 的分支**（MIT 协议）。七层存储、首轮快照注入、
+每消息关键词命中和梦境整理都来自上游；下面「本分支改了什么」一节之外的内容都不是新的。
+
+## 能做什么
+
+- **七层记忆** —— `soul`、`user`、`project`、`fact`、`lesson`、`topic`、`rules`，各是一张表，存在每个工作区自己的
+  SQLite 文件里（`<workspace>/.dsh-meow/memory.db`）。
+- **首轮注入** —— 每个会话的第一条用户消息前面挂一小段快照（soul/user/rules + 项目导引），模型一上来就有上下文。
+- **每消息关键词命中** —— 每条新消息都跟已存 `keywords` 打分，最相关的按字符预算注入。
+- **工具** —— `memory_remember`、`memory_search`、`memory_project`、`memory_read`、`memory_update`、
+  `memory_find_similar`、`memory_dream`。
+- **梦境整理** —— 窗口空闲时把碎记忆压成原子条目、话题和项目总结，带峰时抑制与租约恢复。
+- **对缓存友好的提示词布局** —— system prompt 保持静态，动态内容进用户消息。
+
+## 本分支改了什么
+
+1. **排序权重修正** —— 时间衰减不再直接乘在原始关键词分上，避免「老但完全匹配」压过「新且相关」；importance < 3
+   只在相关度切线下才降权。
+2. **检索准入（gate）** —— 至少两个关键词命中、或一个长词、或直接引用记忆 id，才允许注入；单字噪声不再挤进上下文。
+3. **表面提升（surface boost）** —— 弱相关但字面命中的条目最高抬到 1.4 倍，而不是直接丢掉。
+4. **有效期窗口** —— 每行都有 `valid_from` / `invalid_at`；`memory_search` 支持 `as_of`，只返回在那个时刻有效期覆盖到的记忆
+   （归档条目不会在更早的时间点冒出来）。
+5. **会过期的记忆** —— `memory_remember` 接受 `expire_in`（`30m`/`12h`/`3d`/`2w`）；过期条目不删，但退出检索集。
+6. **写入三分类** —— `memory_remember` 返回 `new` / `noop` / `patch`：同归属、同重要性、同过期、同关键词的重述算
+   no-op，不再白改一次时间戳。
+7. **RRF 工具函数** —— `rrfFill()`（倒数排名融合，把两路排序按名次合并）。
+
+## 安装
+
+```bash
+dsh plugin --profile <profile> add meow-memory-plus
+```
+
+或者用仓库里打出来的包：
+
+```bash
+npm pack
+dsh plugin --profile <profile> add ./meow-memory-plus-0.1.0.tgz
+```
+
+装完重启 DSH。插件首次运行自己建库；从 `meow-memory` 迁过来不用做任何迁移，配置指向同一个工作区就会接上原来的库。
+
+## 配置
+
+配置项和上游完全一致（见 `src/defaults.ts`）：注入预算、命中条数、语言、梦境开关、工作区信任门。默认值即安全，
+空配置也能跑。
+
+## 隐私
+
+这个仓库和打包出来的插件里**只有代码和提示词模板**：没有记忆库、没有会话日志、没有截图、没有任何用户标识。
+`memory.db` 只存在于插件运行的工作区，永不进包。数据流向见 `docs/DETAIL.md`。
+
+## 开发
+
+```bash
+npm install
+npm run build     # esbuild -> lib/index.js
+npm test          # 通用冒烟测试：存储 + 排序，不需要宿主，不含个人数据
+```
+
+## 协议
+
+MIT。上游版权归 Phant0Meow 与 meow-memory 贡献者；本分支的修改归本仓库。

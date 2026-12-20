@@ -1,0 +1,4 @@
+# meow-starmap bundle patch: inserts the star-map view into a profile's layer stack.
+- insert:
+    - id: meow-starmap
+      name: 'meow-starmap'

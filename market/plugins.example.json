@@ -1,0 +1,145 @@
+{
+  "format": 1,
+  "title": {
+    "zh": "Meow 记忆套件",
+    "en": "Meow Memory Suite"
+  },
+  "description": {
+    "zh": "跨会话记忆引擎与它的星图视图：一个记，一个看。",
+    "en": "A cross-session memory engine and its star-map view."
+  },
+  "metadata": {
+    "categories": {
+      "memory": {
+        "title": {
+          "zh": "记忆",
+          "en": "Memory"
+        }
+      }
+    },
+    "labels": {
+      "memory": {
+        "title": {
+          "zh": "记忆",
+          "en": "Memory"
+        }
+      },
+      "context": {
+        "title": {
+          "zh": "上下文",
+          "en": "Context"
+        }
+      },
+      "visualisation": {
+        "title": {
+          "zh": "可视化",
+          "en": "Visualisation"
+        }
+      }
+    },
+    "sortKeys": {}
+  },
+  "plugins": [
+    {
+      "name": "meow-memory-plus",
+      "title": {
+        "zh": "Meow Memory Plus · 记忆增强",
+        "en": "Meow Memory Plus"
+      },
+      "description": {
+        "zh": "七层跨会话记忆：首轮快照注入、每消息关键词命中、有效期窗口、过期记忆与写入三分类，带梦境整理。",
+        "en": "Seven-layer cross-session memory with snapshot injection, keyword hits, validity windows, expiring memories and write triage."
+      },
+      "author": "example",
+      "repository": {
+        "url": "https://github.com/example/dsh-meow-suite",
+        "directory": "packages/meow-memory-plus"
+      },
+      "metadata": {
+        "category": "memory",
+        "keywords": [
+          "memory",
+          "agent-memory",
+          "project-memory",
+          "long-term-memory",
+          "cross-session",
+          "context",
+          "recall",
+          "sqlite",
+          "dream",
+          "记忆",
+          "长期记忆",
+          "跨会话记忆",
+          "记忆库",
+          "记性"
+        ],
+        "labels": [
+          "memory",
+          "context"
+        ],
+        "sortKeys": {}
+      },
+      "versions": [
+        {
+          "version": "0.1.0",
+          "publishTimestamp": 1797779757,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/example/dsh-meow-suite",
+            "commit": "0cea8ed488c94327dd51d88e118e66d1cb991e27",
+            "path": "packages/meow-memory-plus"
+          },
+          "engines": {}
+        }
+      ]
+    },
+    {
+      "name": "meow-starmap",
+      "title": {
+        "zh": "Meow Starmap · 记忆星图",
+        "en": "Meow Starmap"
+      },
+      "description": {
+        "zh": "把 meow-memory 记忆库画成星图：层级成星系、项目成星座、更新越近越亮，支持全库搜索。",
+        "en": "Renders a meow-memory database as a star map: layers become galaxies, projects constellations, recent memories glow."
+      },
+      "author": "example",
+      "repository": {
+        "url": "https://github.com/example/dsh-meow-suite",
+        "directory": "packages/meow-starmap"
+      },
+      "metadata": {
+        "category": "memory",
+        "keywords": [
+          "memory",
+          "starmap",
+          "star-map",
+          "visualisation",
+          "galaxy",
+          "sqlite",
+          "记忆",
+          "星图",
+          "星座",
+          "记忆可视化"
+        ],
+        "labels": [
+          "visualisation"
+        ],
+        "sortKeys": {}
+      },
+      "versions": [
+        {
+          "version": "0.1.0",
+          "publishTimestamp": 1797779757,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/example/dsh-meow-suite",
+            "commit": "0cea8ed488c94327dd51d88e118e66d1cb991e27",
+            "path": "packages/meow-starmap"
+          },
+          "engines": {}
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+node_modules/
+**/lib/index.js
+**/lib/index.js.map
+*.tgz
+*.db
+*.db-wal
+*.db-shm
+.dsh-meow/
+*.log
+.DS_Store
+
+**/lib/prompts

@@ -1,0 +1,76 @@
+# meow-memory-plus
+
+Cross-session project memory for [DeepSeek Harness](https://github.com/deepseek-ai/dsh) (DSH), hardened with
+bitemporal history, retrieval admission control and write-side deduplication.
+
+This is a **fork of [meow-memory](https://github.com/Phant0Meow/dsh-meow-memory) 0.35.0** (MIT). The seven-layer
+storage model, first-turn snapshot injection, per-message keyword hits and dream consolidation come from upstream;
+everything listed under [What this fork adds](#what-this-fork-adds) is new.
+
+## What it does
+
+- **Seven memory layers** — `soul`, `user`, `project`, `fact`, `lesson`, `topic`, `rules`, each a table in a per-workspace
+  SQLite file (`<workspace>/.dsh-meow/memory.db`).
+- **First-turn injection** — one compact snapshot section is prepended to the first user message of every session
+  (soul/user/rules + a project guide), so the model always starts oriented.
+- **Per-message keyword hits** — every incoming message is scored against stored `keywords`; the best matches are
+  injected with a tight character budget.
+- **Tools** — `memory_remember`, `memory_search`, `memory_project`, `memory_read`, `memory_update`,
+  `memory_find_similar`, `memory_dream`.
+- **Dream consolidation** — idle windows are consolidated into atomic memories, topics and project summaries, with
+  peak-hour suppression and lease-based recovery after interruptions.
+- **Cache-friendly prompt layout** — the system prompt stays static; dynamic re-injection goes into user messages.
+
+## What this fork adds
+
+1. **Correct ranking weights** — recency no longer multiplies the raw keyword score in a way that lets an old but
+   perfectly matched memory outrank a fresh one; importance < 3 only re-weights below a relevance cut.
+2. **Retrieval admission (gate)** — a hit is injected only when it has at least two keyword hits, one long keyword, or a
+   direct memory-id reference; single-character noise no longer pushes memories into the context.
+3. **Surface boost** — weakly related but literal matches are lifted by up to ×1.4 instead of being dropped.
+4. **Validity windows** — `valid_from` / `invalid_at` on every row; `memory_search` accepts `as_of` and only returns
+   memories whose validity window covers that moment (archived rows stay invisible for earlier timestamps).
+5. **Expiring memories** — `memory_remember` accepts `expire_in` (`30m`/`12h`/`3d`/`2w`); expired rows leave the
+   searchable set without being deleted.
+6. **Write-side triage** — `memory_remember` returns `new` / `noop` / `patch`: a re-statement with the same scope,
+   importance, expiry and keywords is a no-op instead of a pointless update that bumps timestamps.
+7. **RRF helper** — `rrfFill()` (reciprocal rank fusion, 倒数排名融合) for blending two ranked lists.
+
+## Install
+
+```bash
+dsh plugin --profile <profile> add meow-memory-plus
+```
+
+Or install the packed tarball from this repo:
+
+```bash
+npm pack
+dsh plugin --profile <profile> add ./meow-memory-plus-0.1.0.tgz
+```
+
+Then restart DSH. The plugin creates its database on first use; no migration from `meow-memory` is required —
+point the config at the same workspace and the existing database is picked up as-is.
+
+## Config
+
+All keys are inherited from upstream (see `src/defaults.ts`): injection budgets, hit counts, language, dream switch,
+and the trusted-workspace gate. The defaults are safe; empty config works.
+
+## Privacy
+
+This repository and the packed plugin contain **code and prompt templates only**. No memory database, no session log,
+no screenshot and no user identifier is shipped or uploaded. `memory.db` lives in the workspace where the plugin runs,
+never inside the package. See `docs/DETAIL.md` for the full data-flow note.
+
+## Development
+
+```bash
+npm install
+npm run build     # esbuild -> lib/index.js
+npm test          # generic smoke test: storage + ranking, no host, no personal data
+```
+
+## License
+
+MIT. Upstream copyright: Phant0Meow and the meow-memory contributors. Modifications: this fork.

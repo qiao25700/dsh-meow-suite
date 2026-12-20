@@ -1,0 +1,5 @@
+# meow-memory-plus bundle patch: inserts this plugin into a profile's layer stack.
+# Rows reference the package by name so Node resolution finds the installed code.
+- insert:
+    - id: meow-memory-plus
+      name: 'meow-memory-plus'

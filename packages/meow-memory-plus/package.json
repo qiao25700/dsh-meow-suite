@@ -1,0 +1,66 @@
+{
+  "name": "meow-memory-plus",
+  "version": "0.1.0",
+  "description": "Cross-session project memory for DeepSeek Harness, with bitemporal as-of queries, retrieval-gate hits, hybrid BM25+vector ranking and dream consolidation (fork of meow-memory 0.35.0).",
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "dsh-bundle",
+    "memory",
+    "agent-memory",
+    "project-memory",
+    "long-term-memory",
+    "cross-session",
+    "context",
+    "recall",
+    "sqlite",
+    "dream",
+    "记忆",
+    "长期记忆",
+    "跨会话记忆",
+    "记忆库",
+    "上下文",
+    "记性",
+    "记忆管理"
+  ],
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib/index.js",
+    "lib/index.js.map",
+    "lib/prompts/**",
+    "cordis.patch.yml",
+    "docs/**",
+    "icon.svg",
+    "CHANGELOG.md"
+  ],
+  "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node tests/smoke.mjs",
+    "prepack": "npm run build"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/schemastery": "^3.18.1",
+    "@deepseek-ai/dsh-llm": "*"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-llm": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}
