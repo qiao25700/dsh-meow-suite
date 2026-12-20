@@ -14,15 +14,21 @@ Generate it after committing, so the `git` source carries the real 40-character 
 node scripts/market-index.mjs <owner/repo>     # -> market/plugins.json
 ```
 
-`plugins.example.json` is a sample generated with a placeholder owner; real files must carry the repository you
-actually push to, because the `source.commit` of each version is checked out by hash.
+`plugins.json` here is generated for `qiao25700/dsh-meow-suite`; regenerate it whenever you publish from another
+repository, because the `source.commit` of each version is checked out by hash.
+
+Live index (paste this URL into the DSH market's index setting):
+
+```text
+https://raw.githubusercontent.com/qiao25700/dsh-meow-suite/main/market/plugins.json
+```
 
 ## Two routes into user hands
 
 1. **npm name** — the simplest: publish `meow-memory-plus` and `meow-starmap`, and a market entry can point at
    `source.type: "npm"` with just the version. Users get updates through normal npm releases.
 2. **git** — point `source` at this repository with `commit` + `path` (the package subdirectory). This is what
-   format 1 supports and what the example uses.
+   format 1 supports and what the checked-in index uses.
 
 ## Community list
 
