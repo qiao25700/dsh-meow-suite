@@ -1,5 +1,4 @@
 node_modules/
-**/lib/index.js
 **/lib/index.js.map
 *.tgz
 *.db
@@ -8,5 +7,3 @@ node_modules/
 .dsh-meow/
 *.log
 .DS_Store
-
-**/lib/prompts
