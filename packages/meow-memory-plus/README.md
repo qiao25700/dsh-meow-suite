@@ -46,7 +46,7 @@ Or install the packed tarball from this repo:
 
 ```bash
 npm pack
-dsh plugin --profile <profile> add ./meow-memory-plus-0.1.0.tgz
+dsh plugin --profile <profile> add ./meow-memory-plus-0.1.1.tgz
 ```
 
 Then restart DSH. The plugin creates its database on first use; no migration from `meow-memory` is required —

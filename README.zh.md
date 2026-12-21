@@ -11,7 +11,7 @@
 
 ```bash
 cd packages/meow-memory-plus && npm pack && cd ../..
-dsh plugin --profile <profile> add ./packages/meow-memory-plus/meow-memory-plus-0.1.0.tgz
+dsh plugin --profile <profile> add ./packages/meow-memory-plus/meow-memory-plus-0.1.1.tgz
 cd packages/meow-starmap && npm pack && cd ../..
 dsh plugin --profile <profile> add ./packages/meow-starmap/meow-starmap-0.1.0.tgz
 ```

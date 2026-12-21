@@ -11,7 +11,7 @@ Two DeepSeek Harness plugins that work together:
 
 ```bash
 npm pack --workspace meow-memory-plus   # or: cd packages/meow-memory-plus && npm pack
-dsh plugin --profile <profile> add ./packages/meow-memory-plus/meow-memory-plus-0.1.0.tgz
+dsh plugin --profile <profile> add ./packages/meow-memory-plus/meow-memory-plus-0.1.1.tgz
 dsh plugin --profile <profile> add ./packages/meow-starmap/meow-starmap-0.1.0.tgz
 ```
 

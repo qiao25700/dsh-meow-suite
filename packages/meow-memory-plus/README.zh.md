@@ -40,7 +40,7 @@ dsh plugin --profile <profile> add meow-memory-plus
 
 ```bash
 npm pack
-dsh plugin --profile <profile> add ./meow-memory-plus-0.1.0.tgz
+dsh plugin --profile <profile> add ./meow-memory-plus-0.1.1.tgz
 ```
 
 装完重启 DSH。插件首次运行自己建库；从 `meow-memory` 迁过来不用做任何迁移，配置指向同一个工作区就会接上原来的库。
