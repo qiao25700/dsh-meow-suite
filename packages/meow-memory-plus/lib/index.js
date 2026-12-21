@@ -2541,6 +2541,84 @@ function buildHitInjection(db, workspace, sessionId, userText, opts = {}, dir = 
 import { appendFileSync } from "node:fs";
 import { join as join7 } from "node:path";
 
+// src/dedup.ts
+var DEDUP_COS = 0.55;
+var DEDUP_KW = 3;
+var DEDUP_STRONG_COS = 0.72;
+var DEDUP_STRONG_COV = 0.6;
+var DEDUP_COV_ONLY = 0.78;
+function dupTfMap(tokens) {
+  const m = /* @__PURE__ */ new Map();
+  for (const t of tokens) m.set(t, (m.get(t) ?? 0) + 1);
+  return m;
+}
+function dupCos(ta, tb) {
+  const ma = dupTfMap(ta);
+  const mb = dupTfMap(tb);
+  let dot = 0;
+  let na = 0;
+  let nb = 0;
+  for (const [t, c] of ma) {
+    na += c * c;
+    const d = mb.get(t);
+    if (d) dot += c * d;
+  }
+  for (const c of mb.values()) nb += c * c;
+  return !na || !nb ? 0 : dot / Math.sqrt(na * nb);
+}
+function dupCov(target, against) {
+  if (!target.size) return 0;
+  let inter = 0;
+  for (const t of target) if (against.has(t)) inter++;
+  return inter / target.size;
+}
+function dupKwOverlap(a, b) {
+  const A = (a ?? []).map((k) => String(k).trim().toLowerCase()).filter(Boolean);
+  const B = (b ?? []).map((k) => String(k).trim().toLowerCase()).filter(Boolean);
+  let n = 0;
+  for (const x of A) {
+    for (const y of B) {
+      if (x === y || x.length >= 4 && y.includes(x) || y.length >= 4 && x.includes(y)) {
+        n++;
+        break;
+      }
+    }
+  }
+  return n;
+}
+function dupPairScore(oldContent, newContent, oldKeywords, newKeywords) {
+  const la = tokenize(oldContent);
+  const lb = tokenize(newContent);
+  const ta = new Set(la);
+  const tb = new Set(lb);
+  const cos = dupCos(la, lb);
+  const covOld = dupCov(ta, tb);
+  const covNew = dupCov(tb, ta);
+  const kw = dupKwOverlap(oldKeywords, newKeywords);
+  const hit = cos >= DEDUP_COS && kw >= DEDUP_KW || cos >= DEDUP_STRONG_COS && Math.max(covOld, covNew) >= DEDUP_STRONG_COV || Math.max(covOld, covNew) >= DEDUP_COV_ONLY;
+  return { hit, cos, covOld, covNew, kw };
+}
+function dupMergedContent(oldContent, newContent) {
+  const ta = new Set(tokenize(oldContent));
+  const tb = new Set(tokenize(newContent));
+  const covOld = dupCov(ta, tb);
+  const covNew = dupCov(tb, ta);
+  if (covOld >= 0.9) return newContent;
+  if (covNew >= 0.5) return oldContent;
+  if (oldContent.includes(newContent)) return oldContent;
+  const head = String(oldContent).replace(/[\u3002\uFF1B;\uFF0C,\s]+$/, "");
+  const joined = `${head}\uFF1B\u53E6\uFF1A${newContent}`;
+  return joined.length <= 700 ? joined : `${head}\uFF1B\u53E6\uFF1A${newContent.slice(0, 180)}\u2026`;
+}
+function dupMergeKeywords(a, b) {
+  const out = [];
+  for (const k of [...a ?? [], ...b ?? []]) {
+    const v = String(k).trim();
+    if (v && !out.some((x) => x.toLowerCase() === v.toLowerCase())) out.push(v);
+  }
+  return out.slice(0, 13);
+}
+
 // src/reflect.ts
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
 
@@ -3040,11 +3118,16 @@ function rememberTool(dir, privacy) {
       const existing = db.list(level, { status: "active" });
       let merged;
       let mergedSim = 0;
+      let mergedBest = 0;
       for (const r of existing) {
+        if ((r.project ?? "") !== (project ?? "")) continue;
         const sim = similarity(r.content, content);
-        if (sim >= DEDUP_THRESHOLD && sim > mergedSim) {
+        const dup = dupPairScore(r.content, content, r.keywords, keywords);
+        const best = Math.max(sim, dup.cos);
+        if ((sim >= DEDUP_THRESHOLD || dup.hit) && best > mergedBest) {
           merged = r;
           mergedSim = sim;
+          mergedBest = best;
         }
       }
       const manualKeywords = parsed.keywords !== void 0 && parsed.keywords !== null;
@@ -3065,15 +3148,17 @@ function rememberTool(dir, privacy) {
         };
       }
       if (merged) {
+        const mergedKw = dupMergeKeywords(merged.keywords, keywords);
+        const mergedContent = dupMergedContent(merged.content, content);
         const patch = {
-          content,
+          content: mergedContent,
           importance: Math.max(merged.importance, importance)
         };
         if (project && (level === "project" || level === "fact" || level === "lesson" || level === "topic" || level === "rules")) patch.project = project;
         if (subcategory && level === "project") patch.subcategory = subcategory;
         if (goal && level === "topic") patch.goal = goal;
         if (level === "lesson" && corrected) patch.corrected = 1;
-        patch.keywords = keywords;
+        patch.keywords = mergedKw;
         if (expireAt !== null) patch.expire_at = expireAt;
         if (editCtx) patch.editHistory = appendEditEvent(merged.editHistory_infoFrom, editEventOf(editCtx, "remember"));
         db.update(level, merged.id, patch);

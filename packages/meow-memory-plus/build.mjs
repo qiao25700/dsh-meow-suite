@@ -22,8 +22,20 @@ await esbuild.build({
   legalComments: 'none'
 });
 
+// 同义合并的纯函数单独出一份小包，测试直接 import 它，不用去 bundle 里抽字符串。
+await esbuild.build({
+  entryPoints: ['src/dedup.ts'],
+  outfile: 'lib/dedup.js',
+  bundle: true,
+  format: 'esm',
+  platform: 'node',
+  target: 'node20',
+  sourcemap: true,
+  legalComments: 'none'
+});
+
 // prompt-loader.ts reads <package>/lib/prompts at runtime, so the markdown ships as data, not code.
 rmSync('lib/prompts', { recursive: true, force: true });
 cpSync('src/prompts', 'lib/prompts', { recursive: true });
 
-console.log(`built ${resolve('lib/index.js')} and copied src/prompts -> lib/prompts`);
+console.log(`built ${resolve('lib/index.js')} + ${resolve('lib/dedup.js')} and copied src/prompts -> lib/prompts`);

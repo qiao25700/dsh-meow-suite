@@ -912,6 +912,7 @@ window.__ModuleLoader__.load({
       const [查词, set查词] = useState('')
       const [查出, set查出] = useState([])
       const [回放, set回放] = useState(0)   // 0 = 实时；毫秒值 = 回放到那一刻
+      const [播放中, set播放中] = useState(false)   // 时间轴自动回放（2026-12-21）
       const 回放计时 = useRef(null)
       const [三D就绪, set三D就绪] = useState(false)
       const [三D诊断, set三D诊断] = useState('等待中')
@@ -981,6 +982,44 @@ window.__ModuleLoader__.load({
           set查出(j && j.ok ? (j.hits || []) : [])
         } catch { set查出([]) }
       }, [查词])
+
+      // 播放：从最早一条一路滚到现在（每 450ms 推进一帧，避免每帧都打服务端）
+      useEffect(() => {
+        if (!播放中) return
+        const 时们 = (数据 && 数据.stars ? 数据.stars.map((s) => s.time).filter(Boolean) : []).slice().sort((a, b) => a - b)
+        if (时们.length < 2) { set播放中(false); return }
+        const 起T = 时们[0]
+        const 止T = 时们[时们.length - 1]
+        const 步 = Math.max(Math.round((止T - 起T) / 60), 6 * 3600 * 1000)
+        const 计时 = setInterval(() => {
+          set回放((前) => {
+            const 现在 = 前 && 前 > 起T ? 前 : 起T
+            const 下 = 现在 + 步
+            if (下 >= 止T) { setTimeout(() => set播放中(false), 0); return 止T }
+            return 下
+          })
+        }, 450)
+        return () => clearInterval(计时)
+      }, [播放中])
+
+      // 快捷键：/ 聚焦检索框，Esc 清空结果回实时
+      useEffect(() => {
+        const 按键 = (e) => {
+          const 框 = document.activeElement
+          const 在输入 = 框 && (框.tagName === 'INPUT' || 框.tagName === 'TEXTAREA')
+          if (e.key === '/' && !在输入) {
+            const 搜框 = document.querySelector('input[placeholder^="搜记忆"]')
+            if (搜框) { e.preventDefault(); 搜框.focus() }
+          } else if (e.key === 'Escape') {
+            set查词('')
+            set查出([])
+            if (在输入) 框.blur()
+          }
+        }
+        document.addEventListener('keydown', 按键)
+        return () => document.removeEventListener('keydown', 按键)
+      }, [])
+      // __starmap_ux_patch__
 
       // 初始化 3D 记忆核心（three.js）
       useEffect(() => {
@@ -4808,9 +4847,10 @@ class EffectComposer {
               }, 查出.map((hit, i) => h('div', {
                 key: 'hit' + i,
                 title: String(hit.text || '').slice(0, 600),
+                onClick: () => { if (hit.time) { set回放(hit.time); set查出([]) } },
                 style: {
                   fontSize: 11, lineHeight: 1.45, color: 'rgba(206,220,250,.9)',
-                  padding: '3px 5px', borderRadius: 5, cursor: 'default',
+                  padding: '3px 5px', borderRadius: 5, cursor: hit.time ? 'pointer' : 'default',
                   background: i % 2 ? 'rgba(60,90,170,.10)' : 'transparent',
                 },
               },
@@ -4818,6 +4858,17 @@ class EffectComposer {
                 String(hit.text || '').replace(/\s+/g, ' ').slice(0, 46))))
               : null,
             h('div', { style: { display: 'flex', alignItems: 'center', gap: 7, fontSize: 11, color: 'rgba(190,206,240,.8)' } },
+              h('button', {
+                onClick: () => {
+                  if (播放中) { set播放中(false); return }
+                  const 时们 = (数据 && 数据.stars ? 数据.stars.map((s) => s.time).filter(Boolean) : [])
+                  const 止T = 时们.length ? Math.max.apply(null, 时们) : 0
+                  if (!回放 || (止T && 回放 >= 止T)) set回放(0)
+                  set播放中(true)
+                },
+                title: '从最早一路滚到现在',
+                style: { background: 'rgba(20,40,80,.75)', color: 'rgba(190,220,255,.95)', border: '1px solid rgba(90,140,220,.45)', borderRadius: 6, padding: '1px 7px', fontSize: 11, cursor: 'pointer', lineHeight: '16px' },
+              }, 播放中 ? '⏸' : '▶'),
               h('span', { style: { minWidth: 62 } }, 回放 ? new Date(回放).toLocaleDateString('zh-CN') : '时间轴'),
               h('input', {
                 type: 'range', min: 0, max: 1000, value: 位,

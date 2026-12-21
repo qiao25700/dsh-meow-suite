@@ -1,6 +1,6 @@
 {
   "name": "meow-memory-plus",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Cross-session project memory for DeepSeek Harness, with bitemporal as-of queries, retrieval-gate hits, hybrid BM25+vector ranking and dream consolidation (fork of meow-memory 0.35.0).",
   "keywords": [
     "deepseek-harness",
@@ -34,6 +34,8 @@
   "files": [
     "lib/index.js",
     "lib/index.js.map",
+    "lib/dedup.js",
+    "lib/dedup.js.map",
     "lib/prompts/**",
     "cordis.patch.yml",
     "docs/**",
@@ -48,7 +50,7 @@
   },
   "scripts": {
     "build": "node build.mjs",
-    "test": "node tests/smoke.mjs"
+    "test": "npm run build && node tests/dupmerge.test.mjs && node tests/smoke.mjs"
   },
   "peerDependencies": {
     "@deepseek-ai/schemastery": "^3.18.1",

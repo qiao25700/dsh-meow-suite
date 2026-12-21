@@ -12,6 +12,7 @@ import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { appendFileSync } from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
 import { findSimilar, search, tokenize, type RankedHit } from './bm25.js'
+import { dupMergedContent, dupMergeKeywords, dupPairScore } from './dedup.js'
 import { getDb, getDreamWorkspace, globalProjectMarker, isGlobalProject, projectCovers, projectLabel, projectList, relativeTime, type Level, LEVELS, type MemoryPatch, type MemoryRow, type ProjectSubcategory, PROJECT_SUBCATEGORIES } from './db.js'
 import { fillTemplate, keyedValue } from './prompt-loader.js'
 import { activeHomeDir, homeDirPresets, resolveHomeDir, switchHomeDir } from './home-dir.js'
@@ -555,17 +556,23 @@ function rememberTool(dir: string, privacy: boolean): ToolDefinition {
       // 写入三分类（借自 memU / A-Mem）：no-op 丢弃 / patch 改写 / new 新建。
       // 旧实现「相似就到 0.8 就合并」有两个坑：①一模一样的重复写入每次都会推 updated_at、
       // 刷新鲜度，等于自己给自己投毒；②相似但不同的事实被无条件揉进旧条目，信息被改写掉。
-      // 现在按相似度分三档：≥0.97 视为同一条 → no-op（不写、不动时间戳），[0.8, 0.97) → patch，
+      // 现在：命中判据（dedup.ts 的三路 OR）→ patch；一字不差（Jaccard ≥0.97）→ no-op；
       // 其余 → new。no-op 仍然处理 replaces，因为"这条重复了但另一条该作废"是合法意图。
+      // 跨 project 不合并：project 是归属而不是话题，两条不同项目的记忆即便措辞相近也各留各的。
       const NOOP_THRESHOLD = 0.97
       const existing = db.list(level, { status: 'active' })
       let merged: MemoryRow | undefined
       let mergedSim = 0
+      let mergedBest = 0
       for (const r of existing) {
+        if ((r.project ?? '') !== (project ?? '')) continue
         const sim = similarity(r.content, content)
-        if (sim >= DEDUP_THRESHOLD && sim > mergedSim) {
+        const dup = dupPairScore(r.content, content, r.keywords, keywords)
+        const best = Math.max(sim, dup.cos)
+        if ((sim >= DEDUP_THRESHOLD || dup.hit) && best > mergedBest) {
           merged = r
           mergedSim = sim
+          mergedBest = best
         }
       }
       // no-op 只在「确实没有任何新信息」时成立：同归属、同重要性、没给新死期、没手动改
@@ -589,15 +596,18 @@ function rememberTool(dir: string, privacy: boolean): ToolDefinition {
         }
       }
       if (merged) {
+        // 合并内容与关键词：同义改写保留旧句（别拼成「旧。；另：新」），只有新事实才追加。
+        const mergedKw = dupMergeKeywords(merged.keywords, keywords)
+        const mergedContent = dupMergedContent(merged.content, content)
         const patch: MemoryPatch = {
-          content,
+          content: mergedContent,
           importance: Math.max(merged.importance, importance),
         }
         if (project && (level === 'project' || level === 'fact' || level === 'lesson' || level === 'topic' || level === 'rules')) patch.project = project
         if (subcategory && level === 'project') patch.subcategory = subcategory
         if (goal && level === 'topic') patch.goal = goal
         if (level === 'lesson' && corrected) patch.corrected = 1
-        patch.keywords = keywords // 显式关键词才覆盖合并目标（能走到这里说明关键词非空）
+        patch.keywords = mergedKw // 并集去重（旧关键词 + 本次显式关键词）
         if (expireAt !== null) patch.expire_at = expireAt // 带死期的临时事实，改写时同步死期
         // editHistory（建议三）：合并=内容被本会话本轮的话改写，出处事件追加进历史
         if (editCtx) patch.editHistory = appendEditEvent(merged.editHistory_infoFrom, editEventOf(editCtx, 'remember'))
