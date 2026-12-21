@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.1
+
+### Writes
+
+- Synonym merge (Mem0-style, `src/dedup.ts`): three-way OR criteria replace the old bigram-Jaccard
+  threshold, which never matched Chinese paraphrases on real data (max 0.478). A pair counts as the
+  same fact at (cos >= 0.55 and keyword overlap >= 3), (cos >= 0.72 and one-way coverage >= 0.6),
+  or (one-way coverage >= 0.78).
+- Merging no longer glues paraphrases together: a rewrite that repeats the old row keeps the fuller
+  original; only genuinely new facts are appended (`；另：`) and capped at 700 characters.
+- Cross-project rows are never merged (`project` is an ownership tag, not a topic).
+- Merged rows take the union of both keyword lists (case-insensitive, max 13).
+
+### Packaging
+
+- `lib/dedup.js` ships as a second entry so tests import the real functions.
+- `tests/dupmerge.test.mjs` covers the criteria, merge semantics and keyword union;
+  `npm test` builds and runs it together with the smoke test.
+
 ## 0.1.0
 
 Fork of `meow-memory` 0.35.0.
