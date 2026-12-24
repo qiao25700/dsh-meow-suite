@@ -7,10 +7,14 @@
  * - 副本放 $DSH_HOME/data/session-index.sqlite（与 bin/session-index.mjs 共用同一库与表结构）；
  * - 插件启动后自动做增量同步（按文件大小 + mtime 跳过未变文件），之后每 5 分钟巡检一次；
  *   两个工具执行前也会顺手增量同步（5 秒节流），所以刚发生的新会话不必手动 sync；
+ * - 检索：3 字以上走 trigram FTS；两个字的词走 bigram FTS（词项在写入时切成相邻两字），
+ *   只有单字或非字母数字的两字词退回 LIKE；混合查询按各路相关度相加；
  * - 源会话文件只读，索引库随时可从源文件重建；库内含聊天原文，只留本机。
  *
  * shortcut: 单条消息只存前 20000 字（超长粘贴只能搜到前半段）；要全文匹配时改存分片。
  * shortcut: 索引只认 v4 会话格式（user/message、assistant/message、session、session/title）。
+ * shortcut: 文件级的增量只到 size+mtime；只要文件变了就整会话重解析、删旧消息重插（消息级增量水位还没做）。
+ * shortcut: 单字、带标点的两字词仍走 LIKE 全表扫描；既要查这类词又要快时，补 unigram 索引。
  */
 
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
@@ -21,6 +25,9 @@ import { DatabaseSync } from 'node:sqlite'
 import { zstdDecompressSync } from 'node:zlib'
 
 export const MAX_TEXT = 20000
+export const DEFAULT_READ_MAX_CHARS = 30000
+export const MAX_READ_CHARS = 200000
+export const DEFAULT_PER_SESSION = 2
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
 const SESSION_FILE_RE = /^session(?:\.v\d+)?\.jsonl(?:\.zstd)?$/
 /** meow-memory 的注入/整理模板，不是真实对话。 */
@@ -100,6 +107,19 @@ function clip(text: string): string {
   return text.slice(0, MAX_TEXT) + `\n…[索引截断：原消息 ${text.length} 字，完整原文见会话文件]`
 }
 
+/**
+ * 把正文切成空格分隔的 bigram 词项，供 unicode61 分词器的 FTS5 表使用。
+ * 只保留相邻两字（含 ASCII 词），小写化；空白处的词项不跨段生成。
+ */
+export function bigramTerms(text: string): string {
+  const out: string[] = []
+  for (const chunk of String(text || '').toLowerCase().split(/\s+/)) {
+    const chars = [...chunk]
+    for (let i = 0; i + 1 < chars.length; i++) out.push(chars[i] + chars[i + 1])
+  }
+  return out.join(' ')
+}
+
 /** 从 JSONL 文本里提取会话元信息与正文消息（剔除 reasoning / 系统注入块）。 */
 export function parseSession(text: string): { meta: SessionMeta; messages: SessionMessage[] } {
   const meta: SessionMeta = { id: null, title: null, cwd: null, createdAt: null }
@@ -155,7 +175,7 @@ export function parseSession(text: string): { meta: SessionMeta; messages: Sessi
   return { meta, messages }
 }
 
-const SCHEMA = `
+const BASE_SCHEMA = `
 CREATE TABLE IF NOT EXISTS sessions (
   key TEXT PRIMARY KEY,
   session_id TEXT,
@@ -175,9 +195,13 @@ CREATE TABLE IF NOT EXISTS messages (
   seq INTEGER,
   role TEXT NOT NULL,
   time INTEGER,
-  text TEXT NOT NULL
+  text TEXT NOT NULL,
+  terms TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_messages_key ON messages(key);
+`
+
+const TEXT_FTS_SCHEMA = `
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
   text,
   content='messages',
@@ -196,13 +220,55 @@ CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
 END;
 `
 
+const TERMS_FTS_SCHEMA = `
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_terms_fts USING fts5(
+  terms,
+  content='messages',
+  content_rowid='id',
+  tokenize='unicode61'
+);
+CREATE TRIGGER IF NOT EXISTS messages_terms_ai AFTER INSERT ON messages BEGIN
+  INSERT INTO messages_terms_fts(rowid, terms) VALUES (new.id, new.terms);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_terms_ad AFTER DELETE ON messages BEGIN
+  INSERT INTO messages_terms_fts(messages_terms_fts, rowid, terms) VALUES('delete', old.id, old.terms);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_terms_au AFTER UPDATE ON messages BEGIN
+  INSERT INTO messages_terms_fts(messages_terms_fts, rowid, terms) VALUES('delete', old.id, old.terms);
+  INSERT INTO messages_terms_fts(rowid, terms) VALUES (new.id, new.terms);
+END;
+`
+
 export function openSessionIndexDb(dbFile: string): DatabaseSync {
   if (dbFile !== ':memory:') mkdirSync(dirname(dbFile), { recursive: true })
   const db = new DatabaseSync(dbFile)
   try {
     db.exec('PRAGMA busy_timeout = 5000;')
     if (dbFile !== ':memory:') db.exec('PRAGMA journal_mode = WAL;')
-    db.exec(SCHEMA)
+    db.exec(BASE_SCHEMA)
+    const columns = db.prepare('PRAGMA table_info(messages)').all() as Array<{ name: string }>
+    const needsBackfill = !columns.some((c) => c.name === 'terms')
+    if (needsBackfill) db.exec('ALTER TABLE messages ADD COLUMN terms TEXT')
+    db.exec(TEXT_FTS_SCHEMA)
+    if (needsBackfill) {
+      // 0.1.x 的旧库：给已有消息补上 bigram 词项列（此时 terms 触发器还没建，不会动 terms FTS）
+      const rows = db.prepare('SELECT id, text FROM messages').all() as Array<{ id: number; text: string }>
+      const upd = db.prepare('UPDATE messages SET terms = ? WHERE id = ?')
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        for (const row of rows) upd.run(bigramTerms(row.text), row.id)
+        db.exec('COMMIT')
+      } catch (error) {
+        try { db.exec('ROLLBACK') } catch { /* 忽略 */ }
+        throw error
+      }
+    }
+    db.exec(TERMS_FTS_SCHEMA)
+    if (needsBackfill) {
+      // 一次性的索引补建，保证旧库里的消息也能被新表搜到
+      db.exec("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
+      db.exec("INSERT INTO messages_terms_fts(messages_terms_fts) VALUES('rebuild')")
+    }
   } catch (error) {
     try { db.close() } catch { /* 关库失败不阻塞 */ }
     throw error
@@ -269,8 +335,8 @@ export function indexSessionFile(
         size=excluded.size, mtime_ms=excluded.mtime_ms, message_count=excluded.message_count,
         indexed_at=excluded.indexed_at`)
       .run(key, meta.id, meta.title, meta.cwd, meta.createdAt, lastTime, file, st.size, mtime, messages.length, now)
-    const ins = db.prepare('INSERT INTO messages (key, seq, role, time, text) VALUES (?, ?, ?, ?, ?)')
-    for (const m of messages) ins.run(key, m.seq, m.role, m.time, m.text)
+    const ins = db.prepare('INSERT INTO messages (key, seq, role, time, text, terms) VALUES (?, ?, ?, ?, ?, ?)')
+    for (const m of messages) ins.run(key, m.seq, m.role, m.time, m.text, bigramTerms(m.text))
     db.exec('COMMIT')
   } catch (error) {
     try { db.exec('ROLLBACK') } catch { /* 忽略 */ }
@@ -393,40 +459,196 @@ export interface SessionSearchRow {
   title: string | null
   session_id: string | null
   snippet: string
+  /** 在完整会话里的序号（1 起，按 id 顺序），可直接传给 memory_session_read 的 around。 */
+  ordinal: number
+}
+
+export interface SessionSearchOptions {
+  query: string
+  role?: string
+  limit?: number
+  offset?: number
+  /** 同一个会话最多占几条命中，默认 2，避免长会话霸榜。 */
+  perSession?: number
+  /** 只搜不早于这个时间（YYYY-MM-DD 按北京时间当天 00:00，或毫秒时间戳）。 */
+  after?: string | number
+  /** 只搜不晚于这个时间（YYYY-MM-DD 按北京时间当天 23:59:59.999，或毫秒时间戳）。 */
+  before?: string | number
+  /** 只看工作目录包含这段文字的会话（子串匹配，不区分 ASCII 大小写）。 */
+  dir?: string
+}
+
+export interface SessionSearchPage {
+  rows: SessionSearchRow[]
+  /** 所有过滤条件匹配到的消息总数（同会话限条之前）。 */
+  total: number
+  offset: number
+  nextOffset: number | null
+  perSession: number
+}
+
+function escapeLike(term: string): string {
+  return term.replace(/[\\%_]/g, '\\$&')
+}
+
+function parseDateBound(value: unknown, edge: 'start' | 'end'): number | undefined {
+  if (value === undefined || value === null || value === '') return undefined
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw new Error('时间过滤值不是有效时间')
+    return value
+  }
+  if (typeof value !== 'string') throw new Error('时间过滤值必须是日期字符串')
+  const s = value.trim()
+  if (!s) return undefined
+  const dateOnly = /^\d{4}-\d{2}-\d{2}$/.test(s)
+  const ms = Date.parse(dateOnly ? `${s}T00:00:00+08:00` : s)
+  if (!Number.isFinite(ms)) throw new Error(`日期格式不对：${s}（用 YYYY-MM-DD）`)
+  return dateOnly && edge === 'end' ? ms + 86_400_000 - 1 : ms
+}
+
+export function searchMessagesPage(
+  db: DatabaseSync,
+  {
+    query, role = 'all', limit = 8, offset = 0, perSession = DEFAULT_PER_SESSION, after, before, dir,
+  }: SessionSearchOptions,
+): SessionSearchPage {
+  if (!['all', 'user', 'assistant'].includes(role)) throw new Error('role 只能是 all / user / assistant')
+  const n = Math.max(1, Math.min(50, Number(limit) || 8))
+  const off = Math.max(0, Math.floor(Number(offset) || 0))
+  const cap = Math.max(1, Math.min(20, Math.floor(Number(perSession) || DEFAULT_PER_SESSION)))
+  const terms = String(query || '').trim().split(/\s+/).filter(Boolean)
+  if (terms.length === 0) throw new Error('查询词不能为空')
+  const afterMs = parseDateBound(after, 'start')
+  const beforeMs = parseDateBound(before, 'end')
+  if (afterMs !== undefined && beforeMs !== undefined && afterMs > beforeMs) {
+    throw new Error('after 不能晚于 before')
+  }
+  // 3 字及以上：trigram FTS；两个字的字母数字词：bigram FTS；其余（单字、带标点）退回 LIKE。
+  const longTerms = terms.filter((t) => charLen(t) >= 3)
+  const shortTerms = terms.filter((t) => charLen(t) === 2 && /^[\p{L}\p{N}]{2}$/u.test(t))
+  const likeTerms = terms.filter((t) => charLen(t) < 3 && !shortTerms.includes(t))
+  const hasFts = longTerms.length > 0 || shortTerms.length > 0
+
+  let allowed: Set<number> | null = null
+  const scores = new Map<number, number>()
+  const intersect = (matched: Array<{ id: number; score: number }>): void => {
+    const ids = new Set<number>()
+    for (const r of matched) {
+      const id = Number(r.id)
+      ids.add(id)
+      scores.set(id, (scores.get(id) ?? 0) + Number(r.score))
+    }
+    if (allowed === null) allowed = ids
+    else {
+      const next = new Set<number>()
+      for (const id of ids) if (allowed.has(id)) next.add(id)
+      allowed = next
+    }
+  }
+  if (longTerms.length > 0) {
+    const match = longTerms.map((t) => '"' + t.replace(/"/g, '""') + '"').join(' ')
+    const matched = db.prepare('SELECT rowid AS id, bm25(messages_fts) AS score FROM messages_fts WHERE messages_fts MATCH ?')
+      .all(match) as Array<{ id: number; score: number }>
+    intersect(matched)
+  }
+  if (shortTerms.length > 0) {
+    const match = shortTerms.map((t) => '"' + t.toLowerCase().replace(/"/g, '""') + '"').join(' ')
+    const matched = db.prepare('SELECT rowid AS id, bm25(messages_terms_fts) AS score FROM messages_terms_fts WHERE messages_terms_fts MATCH ?')
+      .all(match) as Array<{ id: number; score: number }>
+    intersect(matched)
+  }
+  if (allowed !== null && allowed.size === 0) {
+    return { rows: [], total: 0, offset: off, nextOffset: null, perSession: cap }
+  }
+
+  const conds: string[] = []
+  const params: Array<string | number> = []
+  if (allowed !== null) {
+    conds.push('m.id IN (SELECT value FROM json_each(?))')
+    params.push(JSON.stringify([...allowed]))
+  }
+  if (role !== 'all') {
+    conds.push('m.role = ?')
+    params.push(role)
+  }
+  if (afterMs !== undefined) {
+    conds.push('m.time >= ?')
+    params.push(afterMs)
+  }
+  if (beforeMs !== undefined) {
+    conds.push('m.time <= ?')
+    params.push(beforeMs)
+  }
+  if (typeof dir === 'string' && dir.trim()) {
+    conds.push("s.cwd LIKE ? ESCAPE '\\'")
+    params.push('%' + escapeLike(dir.trim()) + '%')
+  }
+  for (const t of likeTerms) {
+    conds.push("m.text LIKE ? ESCAPE '\\'")
+    params.push('%' + escapeLike(t) + '%')
+  }
+  const where = conds.length > 0 ? ' WHERE ' + conds.join(' AND ') : ''
+  interface Candidate { id: number; key: string; role: string; time: number | null; cwd: string | null }
+  const candidates = db.prepare(
+    `SELECT m.id, m.key, m.role, m.time, s.cwd FROM messages m JOIN sessions s ON s.key = m.key${where}`,
+  ).all(...params) as unknown as Candidate[]
+  if (hasFts) {
+    candidates.sort((a, b) => {
+      const scoreDiff = (scores.get(Number(a.id)) ?? 0) - (scores.get(Number(b.id)) ?? 0)
+      if (scoreDiff !== 0) return scoreDiff // bm25 越负越相关
+      return (Number(b.time) || 0) - (Number(a.time) || 0) || Number(b.id) - Number(a.id)
+    })
+  } else {
+    candidates.sort((a, b) => (Number(b.time) || 0) - (Number(a.time) || 0) || Number(b.id) - Number(a.id))
+  }
+  const total = candidates.length
+  const seenPerSession = new Map<string, number>()
+  const capped: Candidate[] = []
+  for (const c of candidates) {
+    const used = seenPerSession.get(c.key) ?? 0
+    if (used >= cap) continue
+    seenPerSession.set(c.key, used + 1)
+    capped.push(c)
+  }
+  const page = capped.slice(off, off + n)
+  const nextOffset = off + page.length < capped.length ? off + page.length : null
+  if (page.length === 0) return { rows: [], total, offset: off, nextOffset: null, perSession: cap }
+  interface DetailRow {
+    id: number
+    key: string
+    role: 'user' | 'assistant'
+    time: number | null
+    text: string
+    title: string | null
+    session_id: string | null
+    ordinal: number
+  }
+  const details = db.prepare(`SELECT m.id, m.key, m.role, m.time, m.text, s.title, s.session_id,
+      (SELECT count(*) FROM messages m2 WHERE m2.key = m.key AND m2.id <= m.id) AS ordinal
+    FROM messages m JOIN sessions s ON s.key = m.key
+    WHERE m.id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(page.map((p) => p.id))) as unknown as DetailRow[]
+  const byId = new Map<number, DetailRow>()
+  for (const d of details) byId.set(Number(d.id), d)
+  const rows: SessionSearchRow[] = []
+  for (const c of page) {
+    const d = byId.get(Number(c.id))
+    if (!d) continue
+    rows.push({
+      ...d,
+      id: Number(d.id),
+      time: d.time === null ? null : Number(d.time),
+      ordinal: Number(d.ordinal),
+      snippet: makeSnippet(d.text, terms),
+    })
+  }
+  return { rows, total, offset: off, nextOffset, perSession: cap }
 }
 
 export function searchMessages(
   db: DatabaseSync,
-  { query, role = 'all', limit = 8 }: { query: string; role?: string; limit?: number },
+  options: SessionSearchOptions,
 ): SessionSearchRow[] {
-  if (!['all', 'user', 'assistant'].includes(role)) throw new Error('role 只能是 all / user / assistant')
-  const n = Math.max(1, Math.min(50, Number(limit) || 8))
-  const terms = String(query || '').trim().split(/\s+/).filter(Boolean)
-  if (terms.length === 0) throw new Error('查询词不能为空')
-  const useFts = terms.every((t) => charLen(t) >= 3) // trigram 分词器至少 3 个字才走 FTS
-  let rows: SessionSearchRow[]
-  if (useFts) {
-    const match = terms.map((t) => '"' + t.replace(/"/g, '""') + '"').join(' ')
-    const sql = `SELECT m.id, m.key, m.role, m.time, m.text, s.title, s.session_id
-      FROM messages_fts
-      JOIN messages m ON m.id = messages_fts.rowid
-      JOIN sessions s ON s.key = m.key
-      WHERE messages_fts MATCH ? ${role !== 'all' ? 'AND m.role = ?' : ''}
-      ORDER BY bm25(messages_fts) LIMIT ?`
-    rows = (role === 'all' ? db.prepare(sql).all(match, n) : db.prepare(sql).all(match, role, n)) as unknown as SessionSearchRow[]
-  } else {
-    // 短词（如两个汉字）走 LIKE 兜底；消息表有上限，速度可接受
-    const where = terms.map(() => "m.text LIKE ? ESCAPE '\\'").join(' AND ')
-    const sql = `SELECT m.id, m.key, m.role, m.time, m.text, s.title, s.session_id
-      FROM messages m JOIN sessions s ON s.key = m.key
-      WHERE ${where} ${role !== 'all' ? 'AND m.role = ?' : ''}
-      ORDER BY coalesce(m.time, 0) DESC, m.id DESC LIMIT ?`
-    const args = terms.map((t) => '%' + t.replace(/[\\%_]/g, '\\$&') + '%')
-    rows = (role === 'all'
-      ? db.prepare(sql).all(...args, n)
-      : db.prepare(sql).all(...args, role, n)) as unknown as SessionSearchRow[]
-  }
-  return rows.map((r) => ({ ...r, snippet: makeSnippet(r.text, terms) }))
+  return searchMessagesPage(db, options).rows
 }
 
 interface SessionRow {
@@ -462,22 +684,100 @@ export interface IndexedMessageRow {
   role: 'user' | 'assistant'
   time: number | null
   text: string
+  /** 在完整会话里的序号（1 起，按 id 顺序）。 */
+  ordinal: number
+}
+
+export interface ReadMessagesOptions {
+  limit?: number
+  offset?: number
+  role?: string
+  /** 以完整会话的第 N 条（1 起）为中心自动选窗口，给出后忽略 offset。 */
+  around?: number
+  /** 本次最多返回多少字正文，默认 30000。 */
+  maxChars?: number
+}
+
+export interface ReadMessagesResult {
+  total: number
+  rows: IndexedMessageRow[]
+  offset: number
+  nextOffset: number | null
+  truncated: boolean
+  chars: number
 }
 
 export function readMessages(
   db: DatabaseSync,
   key: string,
-  { limit = 20, offset = 0, role = 'all' }: { limit?: number; offset?: number; role?: string } = {},
-): { total: number; rows: IndexedMessageRow[] } {
+  { limit = 20, offset = 0, role = 'all', around, maxChars = DEFAULT_READ_MAX_CHARS }: ReadMessagesOptions = {},
+): ReadMessagesResult {
   if (!['all', 'user', 'assistant'].includes(role)) throw new Error('role 只能是 all / user / assistant')
   const n = Math.max(1, Math.min(200, Number(limit) || 20))
-  const off = Math.max(0, Number(offset) || 0)
+  const off = Math.max(0, Math.floor(Number(offset) || 0))
+  const budget = Math.max(1, Math.min(MAX_READ_CHARS, Math.floor(Number(maxChars) || DEFAULT_READ_MAX_CHARS)))
   const where = role === 'all' ? 'key = ?' : 'key = ? AND role = ?'
   const args = role === 'all' ? [key] : [key, role]
   const total = (db.prepare(`SELECT count(*) AS n FROM messages WHERE ${where}`).get(...args) as { n: number }).n
-  const rows = db.prepare(`SELECT id, seq, role, time, text FROM messages WHERE ${where} ORDER BY id LIMIT ? OFFSET ?`)
-    .all(...args, n, off) as unknown as IndexedMessageRow[]
-  return { total: Number(total), rows }
+  const totalRows = Number(total)
+  let start = off
+  if (around !== undefined && around !== null) {
+    const aroundN = Math.floor(Number(around))
+    if (!Number.isFinite(aroundN) || aroundN < 1) throw new Error('around 必须是从 1 开始的整数（取搜索结果的 message_no）')
+    const allTotal = Number((db.prepare('SELECT count(*) AS n FROM messages WHERE key = ?').get(key) as { n: number }).n)
+    if (aroundN > allTotal) throw new Error(`around=${aroundN} 超出范围（这个会话索引了 ${allTotal} 条消息）`)
+    const anchor = db.prepare('SELECT id FROM messages WHERE key = ? ORDER BY id LIMIT 1 OFFSET ?')
+      .get(key, aroundN - 1) as { id: number } | undefined
+    if (!anchor) throw new Error(`around=${aroundN} 超出范围（这个会话索引了 ${allTotal} 条消息）`)
+    // 无论锚点本身是否属于当前角色筛选，都数「它前面有多少条符合筛选的消息」；
+    // 锚点被筛掉时，这个数正好是它在筛选结果里的插入位置。
+    const before = (role === 'all'
+      ? db.prepare('SELECT count(*) AS n FROM messages WHERE key = ? AND id < ?').get(key, anchor.id)
+      : db.prepare('SELECT count(*) AS n FROM messages WHERE key = ? AND role = ? AND id < ?').get(key, role, anchor.id)) as { n: number }
+    const anchorPos = Number(before.n)
+    start = Math.max(0, anchorPos - Math.floor((n - 1) / 2))
+    start = Math.min(start, Math.max(0, totalRows - n))
+  }
+  interface RawRow {
+    id: number
+    seq: number | null
+    role: 'user' | 'assistant'
+    time: number | null
+    text: string
+    ordinal: number
+  }
+  const fetched = db.prepare(`SELECT id, seq, role, time, text, ordinal FROM (
+      SELECT id, seq, role, time, text, row_number() OVER (ORDER BY id) AS ordinal
+      FROM messages WHERE key = ?
+    ) WHERE (? = 'all' OR role = ?) ORDER BY id LIMIT ? OFFSET ?`)
+    .all(key, role, role, n, start) as unknown as RawRow[]
+  const rows: IndexedMessageRow[] = []
+  let used = 0
+  let truncated = false
+  for (const raw of fetched) {
+    const room = budget - used
+    if (room <= 0) break
+    const row: IndexedMessageRow = {
+      id: Number(raw.id),
+      seq: raw.seq === null ? null : Number(raw.seq),
+      role: raw.role,
+      time: raw.time === null ? null : Number(raw.time),
+      text: String(raw.text),
+      ordinal: Number(raw.ordinal),
+    }
+    if (row.text.length <= room) {
+      rows.push(row)
+      used += row.text.length
+    } else {
+      const remain = row.text.length - room
+      rows.push({ ...row, text: row.text.slice(0, room) + `\n…[本次输出截断：这条消息还有 ${remain} 字未显示；调大 max_chars 后重读（上限 ${MAX_READ_CHARS} 字）]` })
+      used = budget
+      truncated = true
+      break
+    }
+  }
+  const nextOffset = start + rows.length < totalRows ? start + rows.length : null
+  return { total: totalRows, rows, offset: start, nextOffset, truncated, chars: used }
 }
 
 export function getSessionIndexStats(db: DatabaseSync): {
@@ -638,80 +938,114 @@ async function syncBeforeTool(log?: (message: string) => void): Promise<string> 
 export function sessionSearchTool(log?: (message: string) => void): ToolDefinition {
   return {
     name: 'memory_session_search',
-    description: '用关键词在主人全部历史会话正文里做全文检索（自动增量同步索引）。只收主人和助手说的话，不含推理过程、工具输出和插件注入的系统提示。适合找回“之前聊过什么、主人说过什么、上次做到哪一步”；要看完整上下文用 memory_session_read。多个关键词用空格隔开，要求全部命中。',
+    description: '用关键词在主人全部历史会话正文里做全文检索（自动增量同步索引）。只收主人和助手说的话，不含推理过程、工具输出和插件注入的系统提示。适合找回“之前聊过什么、主人说过什么、上次做到哪一步”；要看完整上下文用 memory_session_read，把命中里的 message_no 传给 around。多个关键词用空格隔开，要求全部命中。支持按角色、时间、工作目录过滤；默认同一会话最多占 2 条命中，避免长会话霸榜。',
     parameters: {
       type: 'object',
       additionalProperties: false,
       required: ['query'],
       properties: {
-        query: { type: 'string', description: '关键词，空格分词、全部命中；单个词至少 1 个字（1–2 字的短词用逐条匹配兜底）' },
+        query: { type: 'string', description: '关键词，空格分词、全部命中；支持单字、两字词（bigram 索引）和长词' },
         role: { type: 'string', enum: ['all', 'user', 'assistant'], default: 'all', description: 'all=主人和助手都搜；user=只搜主人的原话；assistant=只搜助手回复' },
         limit: { type: 'integer', minimum: 1, maximum: 20, default: 8, description: '最多返回多少条命中，默认 8' },
+        offset: { type: 'integer', minimum: 0, default: 0, description: '跳过前面多少条可显示的命中（0 起），配合 next_offset 翻页' },
+        per_session: { type: 'integer', minimum: 1, maximum: 20, default: 2, description: '同一个会话最多占几条命中，默认 2' },
+        after: { type: 'string', description: '只看这个时间之后的消息：YYYY-MM-DD（按北京时间当天 00:00 起）或带时区的 ISO 时间，如 2026-12-01T00:00:00+08:00' },
+        before: { type: 'string', description: '只看这个时间之前的消息：YYYY-MM-DD（按北京时间当天结束）或带时区的 ISO 时间' },
+        dir: { type: 'string', description: '只看工作目录（cwd）包含这段文字的会话，如 大肥鱼工作日记，不区分英文大小写' },
       },
     },
     output: {
       schema: {
         type: 'object',
         additionalProperties: false,
-        required: ['note', 'hits'],
+        required: ['note', 'hits', 'total', 'offset', 'next_offset', 'per_session'],
         properties: {
           note: { type: 'string' },
+          total: { type: 'integer' },
+          offset: { type: 'integer' },
+          next_offset: { type: ['integer', 'null'] },
+          per_session: { type: 'integer' },
           hits: {
             type: 'array',
             items: {
               type: 'object',
               additionalProperties: false,
-              required: ['session_id', 'title', 'time', 'role', 'snippet'],
+              required: ['session_id', 'title', 'time', 'role', 'snippet', 'message_no'],
               properties: {
                 session_id: { type: 'string' },
                 title: { type: 'string' },
                 time: { type: 'string' },
                 role: { type: 'string', enum: ['user', 'assistant'] },
                 snippet: { type: 'string' },
+                message_no: { type: 'integer' },
               },
             },
           },
         },
       },
       render: (_args: unknown, value: unknown) => {
-        const v = value as { note: string; hits: Array<{ session_id: string; title: string; time: string; role: string; snippet: string }> }
+        const v = value as { note: string; hits: Array<{ session_id: string; title: string; time: string; role: string; snippet: string; message_no: number }> }
         const lines = [v.note]
         v.hits.forEach((h, i) => {
           lines.push('')
-          lines.push(`[${i + 1}] ${h.time} · ${h.role === 'user' ? '主人' : '助手'} · 会话：${h.session_id}`)
+          lines.push(`[${i + 1}] ${h.time} · ${h.role === 'user' ? '主人' : '助手'} · 会话：${h.session_id} · 第 ${h.message_no} 条`)
           lines.push(`标题：${h.title}`)
           lines.push(h.snippet)
-          lines.push(`看上下文：memory_session_read(session_id="${h.session_id}")`)
+          lines.push(`看上下文：memory_session_read(session_id="${h.session_id}", around=${h.message_no})`)
         })
         return [{ type: 'text' as const, text: lines.join('\n') }]
       },
     },
     async execute(args: unknown, _exec: ToolRunContext) {
-      const a = (args ?? {}) as { query?: unknown; role?: unknown; limit?: unknown }
+      const a = (args ?? {}) as {
+        query?: unknown; role?: unknown; limit?: unknown; offset?: unknown; per_session?: unknown
+        after?: unknown; before?: unknown; dir?: unknown
+      }
       const query = typeof a.query === 'string' ? a.query.trim() : ''
       if (!query) throw new Error('查询词不能为空')
       const role = typeof a.role === 'string' ? a.role : 'all'
       const limit = typeof a.limit === 'number' ? a.limit : 8
+      const offset = typeof a.offset === 'number' ? a.offset : 0
+      const perSession = typeof a.per_session === 'number' ? a.per_session : DEFAULT_PER_SESSION
+      const after = typeof a.after === 'string' || typeof a.after === 'number' ? a.after : undefined
+      const before = typeof a.before === 'string' || typeof a.before === 'number' ? a.before : undefined
+      const dir = typeof a.dir === 'string' ? a.dir : undefined
       const syncNote = await syncBeforeTool(log)
       const paths = sessionIndexPaths()
-      let rows: SessionSearchRow[]
+      let page: SessionSearchPage
       const db = openSessionIndexDb(paths.db)
       try {
-        rows = searchMessages(db, { query, role, limit })
+        page = searchMessagesPage(db, { query, role, limit, offset, perSession, after, before, dir })
       } finally {
         try { db.close() } catch { /* 忽略 */ }
       }
-      const hits = rows.map((r) => ({
+      const hits = page.rows.map((r) => ({
         session_id: shortId(r.session_id) || r.key,
         title: r.title || '（无标题）',
         time: fmtTime(r.time),
         role: r.role,
         snippet: r.snippet,
+        message_no: r.ordinal,
       }))
-      const note = hits.length > 0
-        ? `${syncNote} 命中 ${hits.length} 条。想看某条前后的完整上下文，用 memory_session_read 传 session_id，必要时调大 limit。`
-        : `${syncNote} 没有找到包含「${query}」的消息。`
-      return { note, hits }
+      let note: string
+      if (hits.length > 0) {
+        const more = page.nextOffset !== null
+          ? `还有更多，用 offset=${page.nextOffset} 继续翻。`
+          : '已到末尾。'
+        note = `${syncNote} 过滤命中 ${page.total} 条（同会话最多取 ${page.perSession} 条后参与翻页）；本次显示第 ${page.offset + 1}–${page.offset + hits.length} 条，${more} 把某条命中的 message_no 传给 memory_session_read 的 around 可看前后文。`
+      } else if (page.total > 0) {
+        note = `${syncNote} 过滤命中 ${page.total} 条，但 offset=${page.offset} 之后没有更多可显示的结果。`
+      } else {
+        note = `${syncNote} 没有找到包含「${query}」的消息。`
+      }
+      return {
+        note,
+        hits,
+        total: page.total,
+        offset: page.offset,
+        next_offset: page.nextOffset,
+        per_session: page.perSession,
+      }
     },
     presentCall(args: unknown): { card: 'generic'; title: string; kind: 'read' } {
       const q = (args as { query?: unknown } | null | undefined)?.query
@@ -723,7 +1057,7 @@ export function sessionSearchTool(log?: (message: string) => void): ToolDefiniti
 export function sessionReadTool(log?: (message: string) => void): ToolDefinition {
   return {
     name: 'memory_session_read',
-    description: '读取历史会话的原文消息（自动增量同步索引）。用会话 id 前缀定位（从 memory_session_search 结果里拿）；返回主人和助手说的话，可按角色过滤、用 offset/limit 分页。',
+    description: '读取历史会话的原文消息（自动增量同步索引）。用会话 id 前缀定位（从 memory_session_search 结果里拿）；返回主人和助手说的话，可按角色过滤、用 offset/limit 分页。每条消息带 message_no（整会话序号）；传 around 可直接读某条前后文并忽略 offset。单次正文默认最多 30000 字，超了会截断并提示。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -733,17 +1067,23 @@ export function sessionReadTool(log?: (message: string) => void): ToolDefinition
         role: { type: 'string', enum: ['all', 'user', 'assistant'], default: 'all', description: 'all=全部；user=只看主人；assistant=只看助手' },
         limit: { type: 'integer', minimum: 1, maximum: 100, default: 20, description: '本次最多返回多少条消息，默认 20' },
         offset: { type: 'integer', minimum: 0, default: 0, description: '从第几条开始（0 起），用于翻页' },
+        around: { type: 'integer', minimum: 1, description: '以完整会话的第 N 条（1 起，即搜索结果里的 message_no）为中心自动选窗口；传了它 offset 不生效，窗口尽量让这条居中' },
+        max_chars: { type: 'integer', minimum: 1000, maximum: 200000, default: 30000, description: '本次返回的正文总字数上限，默认 30000' },
       },
     },
     output: {
       schema: {
         type: 'object',
         additionalProperties: false,
-        required: ['note', 'found', 'total', 'session_id', 'title', 'cwd', 'messages', 'candidates'],
+        required: ['note', 'found', 'total', 'offset', 'next_offset', 'truncated', 'chars', 'session_id', 'title', 'cwd', 'messages', 'candidates'],
         properties: {
           note: { type: 'string' },
           found: { type: 'boolean' },
           total: { type: 'integer' },
+          offset: { type: 'integer' },
+          next_offset: { type: ['integer', 'null'] },
+          truncated: { type: 'boolean' },
+          chars: { type: 'integer' },
           session_id: { type: 'string' },
           title: { type: 'string' },
           cwd: { type: 'string' },
@@ -752,11 +1092,12 @@ export function sessionReadTool(log?: (message: string) => void): ToolDefinition
             items: {
               type: 'object',
               additionalProperties: false,
-              required: ['role', 'time', 'text'],
+              required: ['role', 'time', 'text', 'message_no'],
               properties: {
                 role: { type: 'string', enum: ['user', 'assistant'] },
                 time: { type: 'string' },
                 text: { type: 'string' },
+                message_no: { type: 'integer' },
               },
             },
           },
@@ -781,10 +1122,14 @@ export function sessionReadTool(log?: (message: string) => void): ToolDefinition
           note: string
           found: boolean
           total: number
+          offset: number
+          next_offset: number | null
+          truncated: boolean
+          chars: number
           session_id: string
           title: string
           cwd: string
-          messages: Array<{ role: string; time: string; text: string }>
+          messages: Array<{ role: string; time: string; text: string; message_no: number }>
           candidates: Array<{ session_id: string; title: string; time: string; message_count: number }>
         }
         const lines = [v.note]
@@ -798,19 +1143,24 @@ export function sessionReadTool(log?: (message: string) => void): ToolDefinition
         lines.push(`目录：${v.cwd || '未知'}`)
         for (const m of v.messages) {
           lines.push('')
-          lines.push(`[${m.role === 'user' ? '主人' : '助手'} · ${m.time}]`)
+          lines.push(`[${m.role === 'user' ? '主人' : '助手'} · ${m.time} · 第 ${m.message_no} 条]`)
           lines.push(m.text)
         }
         return [{ type: 'text' as const, text: lines.join('\n') }]
       },
     },
     async execute(args: unknown, _exec: ToolRunContext) {
-      const a = (args ?? {}) as { session_id?: unknown; role?: unknown; limit?: unknown; offset?: unknown }
+      const a = (args ?? {}) as {
+        session_id?: unknown; role?: unknown; limit?: unknown; offset?: unknown
+        around?: unknown; max_chars?: unknown
+      }
       const ref = typeof a.session_id === 'string' ? a.session_id.trim() : ''
       if (!ref) throw new Error('session_id 不能为空')
       const role = typeof a.role === 'string' ? a.role : 'all'
       const limit = typeof a.limit === 'number' ? a.limit : 20
       const offset = typeof a.offset === 'number' ? a.offset : 0
+      const around = typeof a.around === 'number' ? a.around : undefined
+      const maxChars = typeof a.max_chars === 'number' ? a.max_chars : DEFAULT_READ_MAX_CHARS
       const syncNote = await syncBeforeTool(log)
       const paths = sessionIndexPaths()
       const db = openSessionIndexDb(paths.db)
@@ -829,6 +1179,10 @@ export function sessionReadTool(log?: (message: string) => void): ToolDefinition
               : `${syncNote} 找不到匹配「${ref}」的会话。`,
             found: false,
             total: 0,
+            offset: 0,
+            next_offset: null,
+            truncated: false,
+            chars: 0,
             session_id: '',
             title: '',
             cwd: '',
@@ -836,17 +1190,35 @@ export function sessionReadTool(log?: (message: string) => void): ToolDefinition
             candidates: candidateOut.slice(0, 10),
           }
         }
-        const { total, rows } = readMessages(db, found.key, { limit, offset, role })
-        const startAt = Math.max(0, Number(offset) || 0)
-        const note = rows.length > 0
-          ? `${syncNote} 共 ${total} 条，本次显示从第 ${startAt + 1} 条开始的 ${rows.length} 条（用 offset=${startAt + rows.length} 接着翻）。`
-          : total === 0
-            ? `${syncNote} 这个会话${role === 'all' ? '' : '按当前角色筛选后'}没有可显示的消息。`
-            : `${syncNote} 共 ${total} 条，offset=${startAt} 已超出范围。`
+        const result = readMessages(db, found.key, { limit, offset, role, around, maxChars })
+        const { total, rows } = result
+        let note: string
+        if (rows.length > 0) {
+          const first = result.offset + 1
+          const last = result.offset + rows.length
+          const range = `本次显示第 ${first}–${last} 条`
+          const ordinal = rows.length === 1
+            ? `它是整会话第 ${rows[0].ordinal} 条`
+            : `对应整会话第 ${rows[0].ordinal}–${rows[rows.length - 1].ordinal} 条`
+          const centered = around !== undefined ? `已以整会话第 ${Math.floor(around)} 条为中心取窗口；` : ''
+          const next = result.nextOffset !== null ? `，下一页 offset=${result.nextOffset}` : ''
+          const cut = result.truncated
+            ? ` 本次正文达到 ${maxChars} 字上限，最后一条被截断；调大 max_chars 后重读（上限 ${MAX_READ_CHARS} 字）。`
+            : ''
+          note = `${syncNote} ${centered}共 ${total} 条${role === 'all' ? '' : '（按当前角色筛选后）'}，${range}（${ordinal}）${next}。${cut}`
+        } else if (total === 0) {
+          note = `${syncNote} 这个会话${role === 'all' ? '' : '按当前角色筛选后'}没有可显示的消息。`
+        } else {
+          note = `${syncNote} 共 ${total} 条，offset=${result.offset} 已超出范围。`
+        }
         return {
           note,
           found: true,
           total,
+          offset: result.offset,
+          next_offset: result.nextOffset,
+          truncated: result.truncated,
+          chars: result.chars,
           session_id: shortId(found.session_id) || found.key,
           title: found.title || '（无标题）',
           cwd: found.cwd || '',
@@ -854,6 +1226,7 @@ export function sessionReadTool(log?: (message: string) => void): ToolDefinition
             role: m.role,
             time: fmtTime(m.time),
             text: m.text,
+            message_no: m.ordinal,
           })),
           candidates: [],
         }

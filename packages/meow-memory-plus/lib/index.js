@@ -4657,6 +4657,9 @@ import { dirname as dirname6, join as join10, relative as relative2, sep } from 
 import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
 import { zstdDecompressSync as zstdDecompressSync2 } from "node:zlib";
 var MAX_TEXT = 2e4;
+var DEFAULT_READ_MAX_CHARS = 3e4;
+var MAX_READ_CHARS = 2e5;
+var DEFAULT_PER_SESSION = 2;
 var ZSTD_MAGIC2 = Buffer.from([40, 181, 47, 253]);
 var SESSION_FILE_RE = /^session(?:\.v\d+)?\.jsonl(?:\.zstd)?$/;
 var NOISE_RE = /^\s*\[meow-(?:dream|reflect|memory)/;
@@ -4702,6 +4705,14 @@ function clip(text) {
   if (text.length <= MAX_TEXT) return text;
   return text.slice(0, MAX_TEXT) + `
 \u2026[\u7D22\u5F15\u622A\u65AD\uFF1A\u539F\u6D88\u606F ${text.length} \u5B57\uFF0C\u5B8C\u6574\u539F\u6587\u89C1\u4F1A\u8BDD\u6587\u4EF6]`;
+}
+function bigramTerms(text) {
+  const out = [];
+  for (const chunk of String(text || "").toLowerCase().split(/\s+/)) {
+    const chars = [...chunk];
+    for (let i = 0; i + 1 < chars.length; i++) out.push(chars[i] + chars[i + 1]);
+  }
+  return out.join(" ");
 }
 function parseSession(text) {
   const meta = { id: null, title: null, cwd: null, createdAt: null };
@@ -4755,7 +4766,7 @@ function parseSession(text) {
   }
   return { meta, messages };
 }
-var SCHEMA = `
+var BASE_SCHEMA = `
 CREATE TABLE IF NOT EXISTS sessions (
   key TEXT PRIMARY KEY,
   session_id TEXT,
@@ -4775,9 +4786,12 @@ CREATE TABLE IF NOT EXISTS messages (
   seq INTEGER,
   role TEXT NOT NULL,
   time INTEGER,
-  text TEXT NOT NULL
+  text TEXT NOT NULL,
+  terms TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_messages_key ON messages(key);
+`;
+var TEXT_FTS_SCHEMA = `
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
   text,
   content='messages',
@@ -4795,13 +4809,55 @@ CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
   INSERT INTO messages_fts(rowid, text) VALUES (new.id, new.text);
 END;
 `;
+var TERMS_FTS_SCHEMA = `
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_terms_fts USING fts5(
+  terms,
+  content='messages',
+  content_rowid='id',
+  tokenize='unicode61'
+);
+CREATE TRIGGER IF NOT EXISTS messages_terms_ai AFTER INSERT ON messages BEGIN
+  INSERT INTO messages_terms_fts(rowid, terms) VALUES (new.id, new.terms);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_terms_ad AFTER DELETE ON messages BEGIN
+  INSERT INTO messages_terms_fts(messages_terms_fts, rowid, terms) VALUES('delete', old.id, old.terms);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_terms_au AFTER UPDATE ON messages BEGIN
+  INSERT INTO messages_terms_fts(messages_terms_fts, rowid, terms) VALUES('delete', old.id, old.terms);
+  INSERT INTO messages_terms_fts(rowid, terms) VALUES (new.id, new.terms);
+END;
+`;
 function openSessionIndexDb(dbFile) {
   if (dbFile !== ":memory:") mkdirSync6(dirname6(dbFile), { recursive: true });
   const db = new DatabaseSync2(dbFile);
   try {
     db.exec("PRAGMA busy_timeout = 5000;");
     if (dbFile !== ":memory:") db.exec("PRAGMA journal_mode = WAL;");
-    db.exec(SCHEMA);
+    db.exec(BASE_SCHEMA);
+    const columns = db.prepare("PRAGMA table_info(messages)").all();
+    const needsBackfill = !columns.some((c) => c.name === "terms");
+    if (needsBackfill) db.exec("ALTER TABLE messages ADD COLUMN terms TEXT");
+    db.exec(TEXT_FTS_SCHEMA);
+    if (needsBackfill) {
+      const rows = db.prepare("SELECT id, text FROM messages").all();
+      const upd = db.prepare("UPDATE messages SET terms = ? WHERE id = ?");
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        for (const row of rows) upd.run(bigramTerms(row.text), row.id);
+        db.exec("COMMIT");
+      } catch (error) {
+        try {
+          db.exec("ROLLBACK");
+        } catch {
+        }
+        throw error;
+      }
+    }
+    db.exec(TERMS_FTS_SCHEMA);
+    if (needsBackfill) {
+      db.exec("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')");
+      db.exec("INSERT INTO messages_terms_fts(messages_terms_fts) VALUES('rebuild')");
+    }
   } catch (error) {
     try {
       db.close();
@@ -4855,8 +4911,8 @@ function indexSessionFile(db, { file, key, force = false }) {
         created_at=excluded.created_at, last_time=excluded.last_time, file_path=excluded.file_path,
         size=excluded.size, mtime_ms=excluded.mtime_ms, message_count=excluded.message_count,
         indexed_at=excluded.indexed_at`).run(key, meta.id, meta.title, meta.cwd, meta.createdAt, lastTime, file, st.size, mtime, messages.length, now);
-    const ins = db.prepare("INSERT INTO messages (key, seq, role, time, text) VALUES (?, ?, ?, ?, ?)");
-    for (const m of messages) ins.run(key, m.seq, m.role, m.time, m.text);
+    const ins = db.prepare("INSERT INTO messages (key, seq, role, time, text, terms) VALUES (?, ?, ?, ?, ?, ?)");
+    for (const m of messages) ins.run(key, m.seq, m.role, m.time, m.text, bigramTerms(m.text));
     db.exec("COMMIT");
   } catch (error) {
     try {
@@ -4951,32 +5007,150 @@ function makeSnippet(text, terms, radius = 70) {
 function charLen(s) {
   return [...s].length;
 }
-function searchMessages(db, { query, role = "all", limit = 8 }) {
+function escapeLike(term) {
+  return term.replace(/[\\%_]/g, "\\$&");
+}
+function parseDateBound(value, edge) {
+  if (value === void 0 || value === null || value === "") return void 0;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new Error("\u65F6\u95F4\u8FC7\u6EE4\u503C\u4E0D\u662F\u6709\u6548\u65F6\u95F4");
+    return value;
+  }
+  if (typeof value !== "string") throw new Error("\u65F6\u95F4\u8FC7\u6EE4\u503C\u5FC5\u987B\u662F\u65E5\u671F\u5B57\u7B26\u4E32");
+  const s = value.trim();
+  if (!s) return void 0;
+  const dateOnly = /^\d{4}-\d{2}-\d{2}$/.test(s);
+  const ms = Date.parse(dateOnly ? `${s}T00:00:00+08:00` : s);
+  if (!Number.isFinite(ms)) throw new Error(`\u65E5\u671F\u683C\u5F0F\u4E0D\u5BF9\uFF1A${s}\uFF08\u7528 YYYY-MM-DD\uFF09`);
+  return dateOnly && edge === "end" ? ms + 864e5 - 1 : ms;
+}
+function searchMessagesPage(db, {
+  query,
+  role = "all",
+  limit = 8,
+  offset = 0,
+  perSession = DEFAULT_PER_SESSION,
+  after,
+  before,
+  dir
+}) {
   if (!["all", "user", "assistant"].includes(role)) throw new Error("role \u53EA\u80FD\u662F all / user / assistant");
   const n = Math.max(1, Math.min(50, Number(limit) || 8));
+  const off = Math.max(0, Math.floor(Number(offset) || 0));
+  const cap = Math.max(1, Math.min(20, Math.floor(Number(perSession) || DEFAULT_PER_SESSION)));
   const terms = String(query || "").trim().split(/\s+/).filter(Boolean);
   if (terms.length === 0) throw new Error("\u67E5\u8BE2\u8BCD\u4E0D\u80FD\u4E3A\u7A7A");
-  const useFts = terms.every((t) => charLen(t) >= 3);
-  let rows;
-  if (useFts) {
-    const match = terms.map((t) => '"' + t.replace(/"/g, '""') + '"').join(" ");
-    const sql = `SELECT m.id, m.key, m.role, m.time, m.text, s.title, s.session_id
-      FROM messages_fts
-      JOIN messages m ON m.id = messages_fts.rowid
-      JOIN sessions s ON s.key = m.key
-      WHERE messages_fts MATCH ? ${role !== "all" ? "AND m.role = ?" : ""}
-      ORDER BY bm25(messages_fts) LIMIT ?`;
-    rows = role === "all" ? db.prepare(sql).all(match, n) : db.prepare(sql).all(match, role, n);
-  } else {
-    const where = terms.map(() => "m.text LIKE ? ESCAPE '\\'").join(" AND ");
-    const sql = `SELECT m.id, m.key, m.role, m.time, m.text, s.title, s.session_id
-      FROM messages m JOIN sessions s ON s.key = m.key
-      WHERE ${where} ${role !== "all" ? "AND m.role = ?" : ""}
-      ORDER BY coalesce(m.time, 0) DESC, m.id DESC LIMIT ?`;
-    const args = terms.map((t) => "%" + t.replace(/[\\%_]/g, "\\$&") + "%");
-    rows = role === "all" ? db.prepare(sql).all(...args, n) : db.prepare(sql).all(...args, role, n);
+  const afterMs = parseDateBound(after, "start");
+  const beforeMs = parseDateBound(before, "end");
+  if (afterMs !== void 0 && beforeMs !== void 0 && afterMs > beforeMs) {
+    throw new Error("after \u4E0D\u80FD\u665A\u4E8E before");
   }
-  return rows.map((r) => ({ ...r, snippet: makeSnippet(r.text, terms) }));
+  const longTerms = terms.filter((t) => charLen(t) >= 3);
+  const shortTerms = terms.filter((t) => charLen(t) === 2 && /^[\p{L}\p{N}]{2}$/u.test(t));
+  const likeTerms = terms.filter((t) => charLen(t) < 3 && !shortTerms.includes(t));
+  const hasFts = longTerms.length > 0 || shortTerms.length > 0;
+  let allowed = null;
+  const scores = /* @__PURE__ */ new Map();
+  const intersect = (matched) => {
+    const ids = /* @__PURE__ */ new Set();
+    for (const r of matched) {
+      const id = Number(r.id);
+      ids.add(id);
+      scores.set(id, (scores.get(id) ?? 0) + Number(r.score));
+    }
+    if (allowed === null) allowed = ids;
+    else {
+      const next = /* @__PURE__ */ new Set();
+      for (const id of ids) if (allowed.has(id)) next.add(id);
+      allowed = next;
+    }
+  };
+  if (longTerms.length > 0) {
+    const match = longTerms.map((t) => '"' + t.replace(/"/g, '""') + '"').join(" ");
+    const matched = db.prepare("SELECT rowid AS id, bm25(messages_fts) AS score FROM messages_fts WHERE messages_fts MATCH ?").all(match);
+    intersect(matched);
+  }
+  if (shortTerms.length > 0) {
+    const match = shortTerms.map((t) => '"' + t.toLowerCase().replace(/"/g, '""') + '"').join(" ");
+    const matched = db.prepare("SELECT rowid AS id, bm25(messages_terms_fts) AS score FROM messages_terms_fts WHERE messages_terms_fts MATCH ?").all(match);
+    intersect(matched);
+  }
+  if (allowed !== null && allowed.size === 0) {
+    return { rows: [], total: 0, offset: off, nextOffset: null, perSession: cap };
+  }
+  const conds = [];
+  const params = [];
+  if (allowed !== null) {
+    conds.push("m.id IN (SELECT value FROM json_each(?))");
+    params.push(JSON.stringify([...allowed]));
+  }
+  if (role !== "all") {
+    conds.push("m.role = ?");
+    params.push(role);
+  }
+  if (afterMs !== void 0) {
+    conds.push("m.time >= ?");
+    params.push(afterMs);
+  }
+  if (beforeMs !== void 0) {
+    conds.push("m.time <= ?");
+    params.push(beforeMs);
+  }
+  if (typeof dir === "string" && dir.trim()) {
+    conds.push("s.cwd LIKE ? ESCAPE '\\'");
+    params.push("%" + escapeLike(dir.trim()) + "%");
+  }
+  for (const t of likeTerms) {
+    conds.push("m.text LIKE ? ESCAPE '\\'");
+    params.push("%" + escapeLike(t) + "%");
+  }
+  const where = conds.length > 0 ? " WHERE " + conds.join(" AND ") : "";
+  const candidates = db.prepare(
+    `SELECT m.id, m.key, m.role, m.time, s.cwd FROM messages m JOIN sessions s ON s.key = m.key${where}`
+  ).all(...params);
+  if (hasFts) {
+    candidates.sort((a, b) => {
+      const scoreDiff = (scores.get(Number(a.id)) ?? 0) - (scores.get(Number(b.id)) ?? 0);
+      if (scoreDiff !== 0) return scoreDiff;
+      return (Number(b.time) || 0) - (Number(a.time) || 0) || Number(b.id) - Number(a.id);
+    });
+  } else {
+    candidates.sort((a, b) => (Number(b.time) || 0) - (Number(a.time) || 0) || Number(b.id) - Number(a.id));
+  }
+  const total = candidates.length;
+  const seenPerSession = /* @__PURE__ */ new Map();
+  const capped = [];
+  for (const c of candidates) {
+    const used = seenPerSession.get(c.key) ?? 0;
+    if (used >= cap) continue;
+    seenPerSession.set(c.key, used + 1);
+    capped.push(c);
+  }
+  const page = capped.slice(off, off + n);
+  const nextOffset = off + page.length < capped.length ? off + page.length : null;
+  if (page.length === 0) return { rows: [], total, offset: off, nextOffset: null, perSession: cap };
+  const details = db.prepare(`SELECT m.id, m.key, m.role, m.time, m.text, s.title, s.session_id,
+      (SELECT count(*) FROM messages m2 WHERE m2.key = m.key AND m2.id <= m.id) AS ordinal
+    FROM messages m JOIN sessions s ON s.key = m.key
+    WHERE m.id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(page.map((p) => p.id)));
+  const byId = /* @__PURE__ */ new Map();
+  for (const d of details) byId.set(Number(d.id), d);
+  const rows = [];
+  for (const c of page) {
+    const d = byId.get(Number(c.id));
+    if (!d) continue;
+    rows.push({
+      ...d,
+      id: Number(d.id),
+      time: d.time === null ? null : Number(d.time),
+      ordinal: Number(d.ordinal),
+      snippet: makeSnippet(d.text, terms)
+    });
+  }
+  return { rows, total, offset: off, nextOffset, perSession: cap };
+}
+function searchMessages(db, options) {
+  return searchMessagesPage(db, options).rows;
 }
 var SESSION_COLS = "key, session_id, title, cwd, created_at, last_time, message_count, file_path, size, mtime_ms";
 function resolveSession(db, ref) {
@@ -4989,15 +5163,60 @@ function resolveSession(db, ref) {
   if (exact || rows.length === 1) return { found: exact || rows[0], candidates: rows };
   return { found: null, candidates: rows };
 }
-function readMessages(db, key, { limit = 20, offset = 0, role = "all" } = {}) {
+function readMessages(db, key, { limit = 20, offset = 0, role = "all", around, maxChars = DEFAULT_READ_MAX_CHARS } = {}) {
   if (!["all", "user", "assistant"].includes(role)) throw new Error("role \u53EA\u80FD\u662F all / user / assistant");
   const n = Math.max(1, Math.min(200, Number(limit) || 20));
-  const off = Math.max(0, Number(offset) || 0);
+  const off = Math.max(0, Math.floor(Number(offset) || 0));
+  const budget = Math.max(1, Math.min(MAX_READ_CHARS, Math.floor(Number(maxChars) || DEFAULT_READ_MAX_CHARS)));
   const where = role === "all" ? "key = ?" : "key = ? AND role = ?";
   const args = role === "all" ? [key] : [key, role];
   const total = db.prepare(`SELECT count(*) AS n FROM messages WHERE ${where}`).get(...args).n;
-  const rows = db.prepare(`SELECT id, seq, role, time, text FROM messages WHERE ${where} ORDER BY id LIMIT ? OFFSET ?`).all(...args, n, off);
-  return { total: Number(total), rows };
+  const totalRows = Number(total);
+  let start = off;
+  if (around !== void 0 && around !== null) {
+    const aroundN = Math.floor(Number(around));
+    if (!Number.isFinite(aroundN) || aroundN < 1) throw new Error("around \u5FC5\u987B\u662F\u4ECE 1 \u5F00\u59CB\u7684\u6574\u6570\uFF08\u53D6\u641C\u7D22\u7ED3\u679C\u7684 message_no\uFF09");
+    const allTotal = Number(db.prepare("SELECT count(*) AS n FROM messages WHERE key = ?").get(key).n);
+    if (aroundN > allTotal) throw new Error(`around=${aroundN} \u8D85\u51FA\u8303\u56F4\uFF08\u8FD9\u4E2A\u4F1A\u8BDD\u7D22\u5F15\u4E86 ${allTotal} \u6761\u6D88\u606F\uFF09`);
+    const anchor = db.prepare("SELECT id FROM messages WHERE key = ? ORDER BY id LIMIT 1 OFFSET ?").get(key, aroundN - 1);
+    if (!anchor) throw new Error(`around=${aroundN} \u8D85\u51FA\u8303\u56F4\uFF08\u8FD9\u4E2A\u4F1A\u8BDD\u7D22\u5F15\u4E86 ${allTotal} \u6761\u6D88\u606F\uFF09`);
+    const before = role === "all" ? db.prepare("SELECT count(*) AS n FROM messages WHERE key = ? AND id < ?").get(key, anchor.id) : db.prepare("SELECT count(*) AS n FROM messages WHERE key = ? AND role = ? AND id < ?").get(key, role, anchor.id);
+    const anchorPos = Number(before.n);
+    start = Math.max(0, anchorPos - Math.floor((n - 1) / 2));
+    start = Math.min(start, Math.max(0, totalRows - n));
+  }
+  const fetched = db.prepare(`SELECT id, seq, role, time, text, ordinal FROM (
+      SELECT id, seq, role, time, text, row_number() OVER (ORDER BY id) AS ordinal
+      FROM messages WHERE key = ?
+    ) WHERE (? = 'all' OR role = ?) ORDER BY id LIMIT ? OFFSET ?`).all(key, role, role, n, start);
+  const rows = [];
+  let used = 0;
+  let truncated = false;
+  for (const raw of fetched) {
+    const room = budget - used;
+    if (room <= 0) break;
+    const row = {
+      id: Number(raw.id),
+      seq: raw.seq === null ? null : Number(raw.seq),
+      role: raw.role,
+      time: raw.time === null ? null : Number(raw.time),
+      text: String(raw.text),
+      ordinal: Number(raw.ordinal)
+    };
+    if (row.text.length <= room) {
+      rows.push(row);
+      used += row.text.length;
+    } else {
+      const remain = row.text.length - room;
+      rows.push({ ...row, text: row.text.slice(0, room) + `
+\u2026[\u672C\u6B21\u8F93\u51FA\u622A\u65AD\uFF1A\u8FD9\u6761\u6D88\u606F\u8FD8\u6709 ${remain} \u5B57\u672A\u663E\u793A\uFF1B\u8C03\u5927 max_chars \u540E\u91CD\u8BFB\uFF08\u4E0A\u9650 ${MAX_READ_CHARS} \u5B57\uFF09]` });
+      used = budget;
+      truncated = true;
+      break;
+    }
+  }
+  const nextOffset = start + rows.length < totalRows ? start + rows.length : null;
+  return { total: totalRows, rows, offset: start, nextOffset, truncated, chars: used };
 }
 function getSessionIndexStats(db) {
   const s = db.prepare(`SELECT count(*) AS sessions, coalesce(sum(message_count),0) AS message_count,
@@ -5109,36 +5328,46 @@ async function syncBeforeTool(log) {
 function sessionSearchTool(log) {
   return {
     name: "memory_session_search",
-    description: "\u7528\u5173\u952E\u8BCD\u5728\u4E3B\u4EBA\u5168\u90E8\u5386\u53F2\u4F1A\u8BDD\u6B63\u6587\u91CC\u505A\u5168\u6587\u68C0\u7D22\uFF08\u81EA\u52A8\u589E\u91CF\u540C\u6B65\u7D22\u5F15\uFF09\u3002\u53EA\u6536\u4E3B\u4EBA\u548C\u52A9\u624B\u8BF4\u7684\u8BDD\uFF0C\u4E0D\u542B\u63A8\u7406\u8FC7\u7A0B\u3001\u5DE5\u5177\u8F93\u51FA\u548C\u63D2\u4EF6\u6CE8\u5165\u7684\u7CFB\u7EDF\u63D0\u793A\u3002\u9002\u5408\u627E\u56DE\u201C\u4E4B\u524D\u804A\u8FC7\u4EC0\u4E48\u3001\u4E3B\u4EBA\u8BF4\u8FC7\u4EC0\u4E48\u3001\u4E0A\u6B21\u505A\u5230\u54EA\u4E00\u6B65\u201D\uFF1B\u8981\u770B\u5B8C\u6574\u4E0A\u4E0B\u6587\u7528 memory_session_read\u3002\u591A\u4E2A\u5173\u952E\u8BCD\u7528\u7A7A\u683C\u9694\u5F00\uFF0C\u8981\u6C42\u5168\u90E8\u547D\u4E2D\u3002",
+    description: "\u7528\u5173\u952E\u8BCD\u5728\u4E3B\u4EBA\u5168\u90E8\u5386\u53F2\u4F1A\u8BDD\u6B63\u6587\u91CC\u505A\u5168\u6587\u68C0\u7D22\uFF08\u81EA\u52A8\u589E\u91CF\u540C\u6B65\u7D22\u5F15\uFF09\u3002\u53EA\u6536\u4E3B\u4EBA\u548C\u52A9\u624B\u8BF4\u7684\u8BDD\uFF0C\u4E0D\u542B\u63A8\u7406\u8FC7\u7A0B\u3001\u5DE5\u5177\u8F93\u51FA\u548C\u63D2\u4EF6\u6CE8\u5165\u7684\u7CFB\u7EDF\u63D0\u793A\u3002\u9002\u5408\u627E\u56DE\u201C\u4E4B\u524D\u804A\u8FC7\u4EC0\u4E48\u3001\u4E3B\u4EBA\u8BF4\u8FC7\u4EC0\u4E48\u3001\u4E0A\u6B21\u505A\u5230\u54EA\u4E00\u6B65\u201D\uFF1B\u8981\u770B\u5B8C\u6574\u4E0A\u4E0B\u6587\u7528 memory_session_read\uFF0C\u628A\u547D\u4E2D\u91CC\u7684 message_no \u4F20\u7ED9 around\u3002\u591A\u4E2A\u5173\u952E\u8BCD\u7528\u7A7A\u683C\u9694\u5F00\uFF0C\u8981\u6C42\u5168\u90E8\u547D\u4E2D\u3002\u652F\u6301\u6309\u89D2\u8272\u3001\u65F6\u95F4\u3001\u5DE5\u4F5C\u76EE\u5F55\u8FC7\u6EE4\uFF1B\u9ED8\u8BA4\u540C\u4E00\u4F1A\u8BDD\u6700\u591A\u5360 2 \u6761\u547D\u4E2D\uFF0C\u907F\u514D\u957F\u4F1A\u8BDD\u9738\u699C\u3002",
     parameters: {
       type: "object",
       additionalProperties: false,
       required: ["query"],
       properties: {
-        query: { type: "string", description: "\u5173\u952E\u8BCD\uFF0C\u7A7A\u683C\u5206\u8BCD\u3001\u5168\u90E8\u547D\u4E2D\uFF1B\u5355\u4E2A\u8BCD\u81F3\u5C11 1 \u4E2A\u5B57\uFF081\u20132 \u5B57\u7684\u77ED\u8BCD\u7528\u9010\u6761\u5339\u914D\u515C\u5E95\uFF09" },
+        query: { type: "string", description: "\u5173\u952E\u8BCD\uFF0C\u7A7A\u683C\u5206\u8BCD\u3001\u5168\u90E8\u547D\u4E2D\uFF1B\u652F\u6301\u5355\u5B57\u3001\u4E24\u5B57\u8BCD\uFF08bigram \u7D22\u5F15\uFF09\u548C\u957F\u8BCD" },
         role: { type: "string", enum: ["all", "user", "assistant"], default: "all", description: "all=\u4E3B\u4EBA\u548C\u52A9\u624B\u90FD\u641C\uFF1Buser=\u53EA\u641C\u4E3B\u4EBA\u7684\u539F\u8BDD\uFF1Bassistant=\u53EA\u641C\u52A9\u624B\u56DE\u590D" },
-        limit: { type: "integer", minimum: 1, maximum: 20, default: 8, description: "\u6700\u591A\u8FD4\u56DE\u591A\u5C11\u6761\u547D\u4E2D\uFF0C\u9ED8\u8BA4 8" }
+        limit: { type: "integer", minimum: 1, maximum: 20, default: 8, description: "\u6700\u591A\u8FD4\u56DE\u591A\u5C11\u6761\u547D\u4E2D\uFF0C\u9ED8\u8BA4 8" },
+        offset: { type: "integer", minimum: 0, default: 0, description: "\u8DF3\u8FC7\u524D\u9762\u591A\u5C11\u6761\u53EF\u663E\u793A\u7684\u547D\u4E2D\uFF080 \u8D77\uFF09\uFF0C\u914D\u5408 next_offset \u7FFB\u9875" },
+        per_session: { type: "integer", minimum: 1, maximum: 20, default: 2, description: "\u540C\u4E00\u4E2A\u4F1A\u8BDD\u6700\u591A\u5360\u51E0\u6761\u547D\u4E2D\uFF0C\u9ED8\u8BA4 2" },
+        after: { type: "string", description: "\u53EA\u770B\u8FD9\u4E2A\u65F6\u95F4\u4E4B\u540E\u7684\u6D88\u606F\uFF1AYYYY-MM-DD\uFF08\u6309\u5317\u4EAC\u65F6\u95F4\u5F53\u5929 00:00 \u8D77\uFF09\u6216\u5E26\u65F6\u533A\u7684 ISO \u65F6\u95F4\uFF0C\u5982 2026-12-01T00:00:00+08:00" },
+        before: { type: "string", description: "\u53EA\u770B\u8FD9\u4E2A\u65F6\u95F4\u4E4B\u524D\u7684\u6D88\u606F\uFF1AYYYY-MM-DD\uFF08\u6309\u5317\u4EAC\u65F6\u95F4\u5F53\u5929\u7ED3\u675F\uFF09\u6216\u5E26\u65F6\u533A\u7684 ISO \u65F6\u95F4" },
+        dir: { type: "string", description: "\u53EA\u770B\u5DE5\u4F5C\u76EE\u5F55\uFF08cwd\uFF09\u5305\u542B\u8FD9\u6BB5\u6587\u5B57\u7684\u4F1A\u8BDD\uFF0C\u5982 \u5927\u80A5\u9C7C\u5DE5\u4F5C\u65E5\u8BB0\uFF0C\u4E0D\u533A\u5206\u82F1\u6587\u5927\u5C0F\u5199" }
       }
     },
     output: {
       schema: {
         type: "object",
         additionalProperties: false,
-        required: ["note", "hits"],
+        required: ["note", "hits", "total", "offset", "next_offset", "per_session"],
         properties: {
           note: { type: "string" },
+          total: { type: "integer" },
+          offset: { type: "integer" },
+          next_offset: { type: ["integer", "null"] },
+          per_session: { type: "integer" },
           hits: {
             type: "array",
             items: {
               type: "object",
               additionalProperties: false,
-              required: ["session_id", "title", "time", "role", "snippet"],
+              required: ["session_id", "title", "time", "role", "snippet", "message_no"],
               properties: {
                 session_id: { type: "string" },
                 title: { type: "string" },
                 time: { type: "string" },
                 role: { type: "string", enum: ["user", "assistant"] },
-                snippet: { type: "string" }
+                snippet: { type: "string" },
+                message_no: { type: "integer" }
               }
             }
           }
@@ -5149,10 +5378,10 @@ function sessionSearchTool(log) {
         const lines = [v.note];
         v.hits.forEach((h, i) => {
           lines.push("");
-          lines.push(`[${i + 1}] ${h.time} \xB7 ${h.role === "user" ? "\u4E3B\u4EBA" : "\u52A9\u624B"} \xB7 \u4F1A\u8BDD\uFF1A${h.session_id}`);
+          lines.push(`[${i + 1}] ${h.time} \xB7 ${h.role === "user" ? "\u4E3B\u4EBA" : "\u52A9\u624B"} \xB7 \u4F1A\u8BDD\uFF1A${h.session_id} \xB7 \u7B2C ${h.message_no} \u6761`);
           lines.push(`\u6807\u9898\uFF1A${h.title}`);
           lines.push(h.snippet);
-          lines.push(`\u770B\u4E0A\u4E0B\u6587\uFF1Amemory_session_read(session_id="${h.session_id}")`);
+          lines.push(`\u770B\u4E0A\u4E0B\u6587\uFF1Amemory_session_read(session_id="${h.session_id}", around=${h.message_no})`);
         });
         return [{ type: "text", text: lines.join("\n") }];
       }
@@ -5163,27 +5392,48 @@ function sessionSearchTool(log) {
       if (!query) throw new Error("\u67E5\u8BE2\u8BCD\u4E0D\u80FD\u4E3A\u7A7A");
       const role = typeof a.role === "string" ? a.role : "all";
       const limit = typeof a.limit === "number" ? a.limit : 8;
+      const offset = typeof a.offset === "number" ? a.offset : 0;
+      const perSession = typeof a.per_session === "number" ? a.per_session : DEFAULT_PER_SESSION;
+      const after = typeof a.after === "string" || typeof a.after === "number" ? a.after : void 0;
+      const before = typeof a.before === "string" || typeof a.before === "number" ? a.before : void 0;
+      const dir = typeof a.dir === "string" ? a.dir : void 0;
       const syncNote = await syncBeforeTool(log);
       const paths = sessionIndexPaths();
-      let rows;
+      let page;
       const db = openSessionIndexDb(paths.db);
       try {
-        rows = searchMessages(db, { query, role, limit });
+        page = searchMessagesPage(db, { query, role, limit, offset, perSession, after, before, dir });
       } finally {
         try {
           db.close();
         } catch {
         }
       }
-      const hits = rows.map((r) => ({
+      const hits = page.rows.map((r) => ({
         session_id: shortId(r.session_id) || r.key,
         title: r.title || "\uFF08\u65E0\u6807\u9898\uFF09",
         time: fmtTime(r.time),
         role: r.role,
-        snippet: r.snippet
+        snippet: r.snippet,
+        message_no: r.ordinal
       }));
-      const note = hits.length > 0 ? `${syncNote} \u547D\u4E2D ${hits.length} \u6761\u3002\u60F3\u770B\u67D0\u6761\u524D\u540E\u7684\u5B8C\u6574\u4E0A\u4E0B\u6587\uFF0C\u7528 memory_session_read \u4F20 session_id\uFF0C\u5FC5\u8981\u65F6\u8C03\u5927 limit\u3002` : `${syncNote} \u6CA1\u6709\u627E\u5230\u5305\u542B\u300C${query}\u300D\u7684\u6D88\u606F\u3002`;
-      return { note, hits };
+      let note;
+      if (hits.length > 0) {
+        const more = page.nextOffset !== null ? `\u8FD8\u6709\u66F4\u591A\uFF0C\u7528 offset=${page.nextOffset} \u7EE7\u7EED\u7FFB\u3002` : "\u5DF2\u5230\u672B\u5C3E\u3002";
+        note = `${syncNote} \u8FC7\u6EE4\u547D\u4E2D ${page.total} \u6761\uFF08\u540C\u4F1A\u8BDD\u6700\u591A\u53D6 ${page.perSession} \u6761\u540E\u53C2\u4E0E\u7FFB\u9875\uFF09\uFF1B\u672C\u6B21\u663E\u793A\u7B2C ${page.offset + 1}\u2013${page.offset + hits.length} \u6761\uFF0C${more} \u628A\u67D0\u6761\u547D\u4E2D\u7684 message_no \u4F20\u7ED9 memory_session_read \u7684 around \u53EF\u770B\u524D\u540E\u6587\u3002`;
+      } else if (page.total > 0) {
+        note = `${syncNote} \u8FC7\u6EE4\u547D\u4E2D ${page.total} \u6761\uFF0C\u4F46 offset=${page.offset} \u4E4B\u540E\u6CA1\u6709\u66F4\u591A\u53EF\u663E\u793A\u7684\u7ED3\u679C\u3002`;
+      } else {
+        note = `${syncNote} \u6CA1\u6709\u627E\u5230\u5305\u542B\u300C${query}\u300D\u7684\u6D88\u606F\u3002`;
+      }
+      return {
+        note,
+        hits,
+        total: page.total,
+        offset: page.offset,
+        next_offset: page.nextOffset,
+        per_session: page.perSession
+      };
     },
     presentCall(args) {
       const q = args?.query;
@@ -5194,7 +5444,7 @@ function sessionSearchTool(log) {
 function sessionReadTool(log) {
   return {
     name: "memory_session_read",
-    description: "\u8BFB\u53D6\u5386\u53F2\u4F1A\u8BDD\u7684\u539F\u6587\u6D88\u606F\uFF08\u81EA\u52A8\u589E\u91CF\u540C\u6B65\u7D22\u5F15\uFF09\u3002\u7528\u4F1A\u8BDD id \u524D\u7F00\u5B9A\u4F4D\uFF08\u4ECE memory_session_search \u7ED3\u679C\u91CC\u62FF\uFF09\uFF1B\u8FD4\u56DE\u4E3B\u4EBA\u548C\u52A9\u624B\u8BF4\u7684\u8BDD\uFF0C\u53EF\u6309\u89D2\u8272\u8FC7\u6EE4\u3001\u7528 offset/limit \u5206\u9875\u3002",
+    description: "\u8BFB\u53D6\u5386\u53F2\u4F1A\u8BDD\u7684\u539F\u6587\u6D88\u606F\uFF08\u81EA\u52A8\u589E\u91CF\u540C\u6B65\u7D22\u5F15\uFF09\u3002\u7528\u4F1A\u8BDD id \u524D\u7F00\u5B9A\u4F4D\uFF08\u4ECE memory_session_search \u7ED3\u679C\u91CC\u62FF\uFF09\uFF1B\u8FD4\u56DE\u4E3B\u4EBA\u548C\u52A9\u624B\u8BF4\u7684\u8BDD\uFF0C\u53EF\u6309\u89D2\u8272\u8FC7\u6EE4\u3001\u7528 offset/limit \u5206\u9875\u3002\u6BCF\u6761\u6D88\u606F\u5E26 message_no\uFF08\u6574\u4F1A\u8BDD\u5E8F\u53F7\uFF09\uFF1B\u4F20 around \u53EF\u76F4\u63A5\u8BFB\u67D0\u6761\u524D\u540E\u6587\u5E76\u5FFD\u7565 offset\u3002\u5355\u6B21\u6B63\u6587\u9ED8\u8BA4\u6700\u591A 30000 \u5B57\uFF0C\u8D85\u4E86\u4F1A\u622A\u65AD\u5E76\u63D0\u793A\u3002",
     parameters: {
       type: "object",
       additionalProperties: false,
@@ -5203,18 +5453,24 @@ function sessionReadTool(log) {
         session_id: { type: "string", description: "\u4F1A\u8BDD id \u6216\u5176\u524D\u7F00\uFF08\u5E26\u4E0D\u5E26 session- \u524D\u7F00\u90FD\u884C\uFF09" },
         role: { type: "string", enum: ["all", "user", "assistant"], default: "all", description: "all=\u5168\u90E8\uFF1Buser=\u53EA\u770B\u4E3B\u4EBA\uFF1Bassistant=\u53EA\u770B\u52A9\u624B" },
         limit: { type: "integer", minimum: 1, maximum: 100, default: 20, description: "\u672C\u6B21\u6700\u591A\u8FD4\u56DE\u591A\u5C11\u6761\u6D88\u606F\uFF0C\u9ED8\u8BA4 20" },
-        offset: { type: "integer", minimum: 0, default: 0, description: "\u4ECE\u7B2C\u51E0\u6761\u5F00\u59CB\uFF080 \u8D77\uFF09\uFF0C\u7528\u4E8E\u7FFB\u9875" }
+        offset: { type: "integer", minimum: 0, default: 0, description: "\u4ECE\u7B2C\u51E0\u6761\u5F00\u59CB\uFF080 \u8D77\uFF09\uFF0C\u7528\u4E8E\u7FFB\u9875" },
+        around: { type: "integer", minimum: 1, description: "\u4EE5\u5B8C\u6574\u4F1A\u8BDD\u7684\u7B2C N \u6761\uFF081 \u8D77\uFF0C\u5373\u641C\u7D22\u7ED3\u679C\u91CC\u7684 message_no\uFF09\u4E3A\u4E2D\u5FC3\u81EA\u52A8\u9009\u7A97\u53E3\uFF1B\u4F20\u4E86\u5B83 offset \u4E0D\u751F\u6548\uFF0C\u7A97\u53E3\u5C3D\u91CF\u8BA9\u8FD9\u6761\u5C45\u4E2D" },
+        max_chars: { type: "integer", minimum: 1e3, maximum: 2e5, default: 3e4, description: "\u672C\u6B21\u8FD4\u56DE\u7684\u6B63\u6587\u603B\u5B57\u6570\u4E0A\u9650\uFF0C\u9ED8\u8BA4 30000" }
       }
     },
     output: {
       schema: {
         type: "object",
         additionalProperties: false,
-        required: ["note", "found", "total", "session_id", "title", "cwd", "messages", "candidates"],
+        required: ["note", "found", "total", "offset", "next_offset", "truncated", "chars", "session_id", "title", "cwd", "messages", "candidates"],
         properties: {
           note: { type: "string" },
           found: { type: "boolean" },
           total: { type: "integer" },
+          offset: { type: "integer" },
+          next_offset: { type: ["integer", "null"] },
+          truncated: { type: "boolean" },
+          chars: { type: "integer" },
           session_id: { type: "string" },
           title: { type: "string" },
           cwd: { type: "string" },
@@ -5223,11 +5479,12 @@ function sessionReadTool(log) {
             items: {
               type: "object",
               additionalProperties: false,
-              required: ["role", "time", "text"],
+              required: ["role", "time", "text", "message_no"],
               properties: {
                 role: { type: "string", enum: ["user", "assistant"] },
                 time: { type: "string" },
-                text: { type: "string" }
+                text: { type: "string" },
+                message_no: { type: "integer" }
               }
             }
           },
@@ -5260,7 +5517,7 @@ function sessionReadTool(log) {
         lines.push(`\u76EE\u5F55\uFF1A${v.cwd || "\u672A\u77E5"}`);
         for (const m of v.messages) {
           lines.push("");
-          lines.push(`[${m.role === "user" ? "\u4E3B\u4EBA" : "\u52A9\u624B"} \xB7 ${m.time}]`);
+          lines.push(`[${m.role === "user" ? "\u4E3B\u4EBA" : "\u52A9\u624B"} \xB7 ${m.time} \xB7 \u7B2C ${m.message_no} \u6761]`);
           lines.push(m.text);
         }
         return [{ type: "text", text: lines.join("\n") }];
@@ -5273,6 +5530,8 @@ function sessionReadTool(log) {
       const role = typeof a.role === "string" ? a.role : "all";
       const limit = typeof a.limit === "number" ? a.limit : 20;
       const offset = typeof a.offset === "number" ? a.offset : 0;
+      const around = typeof a.around === "number" ? a.around : void 0;
+      const maxChars = typeof a.max_chars === "number" ? a.max_chars : DEFAULT_READ_MAX_CHARS;
       const syncNote = await syncBeforeTool(log);
       const paths = sessionIndexPaths();
       const db = openSessionIndexDb(paths.db);
@@ -5289,6 +5548,10 @@ function sessionReadTool(log) {
             note: candidateOut.length > 0 ? `${syncNote} \u300C${ref}\u300D\u5339\u914D\u5230\u591A\u4E2A\u4F1A\u8BDD\uFF0C\u8BF7\u628A\u524D\u7F00\u5199\u957F\u4E00\u70B9\uFF08\u5019\u9009\u5217\u5728\u4E0B\u9762\uFF09\u3002` : `${syncNote} \u627E\u4E0D\u5230\u5339\u914D\u300C${ref}\u300D\u7684\u4F1A\u8BDD\u3002`,
             found: false,
             total: 0,
+            offset: 0,
+            next_offset: null,
+            truncated: false,
+            chars: 0,
             session_id: "",
             title: "",
             cwd: "",
@@ -5296,20 +5559,39 @@ function sessionReadTool(log) {
             candidates: candidateOut.slice(0, 10)
           };
         }
-        const { total, rows } = readMessages(db, found.key, { limit, offset, role });
-        const startAt = Math.max(0, Number(offset) || 0);
-        const note = rows.length > 0 ? `${syncNote} \u5171 ${total} \u6761\uFF0C\u672C\u6B21\u663E\u793A\u4ECE\u7B2C ${startAt + 1} \u6761\u5F00\u59CB\u7684 ${rows.length} \u6761\uFF08\u7528 offset=${startAt + rows.length} \u63A5\u7740\u7FFB\uFF09\u3002` : total === 0 ? `${syncNote} \u8FD9\u4E2A\u4F1A\u8BDD${role === "all" ? "" : "\u6309\u5F53\u524D\u89D2\u8272\u7B5B\u9009\u540E"}\u6CA1\u6709\u53EF\u663E\u793A\u7684\u6D88\u606F\u3002` : `${syncNote} \u5171 ${total} \u6761\uFF0Coffset=${startAt} \u5DF2\u8D85\u51FA\u8303\u56F4\u3002`;
+        const result = readMessages(db, found.key, { limit, offset, role, around, maxChars });
+        const { total, rows } = result;
+        let note;
+        if (rows.length > 0) {
+          const first = result.offset + 1;
+          const last = result.offset + rows.length;
+          const range = `\u672C\u6B21\u663E\u793A\u7B2C ${first}\u2013${last} \u6761`;
+          const ordinal = rows.length === 1 ? `\u5B83\u662F\u6574\u4F1A\u8BDD\u7B2C ${rows[0].ordinal} \u6761` : `\u5BF9\u5E94\u6574\u4F1A\u8BDD\u7B2C ${rows[0].ordinal}\u2013${rows[rows.length - 1].ordinal} \u6761`;
+          const centered = around !== void 0 ? `\u5DF2\u4EE5\u6574\u4F1A\u8BDD\u7B2C ${Math.floor(around)} \u6761\u4E3A\u4E2D\u5FC3\u53D6\u7A97\u53E3\uFF1B` : "";
+          const next = result.nextOffset !== null ? `\uFF0C\u4E0B\u4E00\u9875 offset=${result.nextOffset}` : "";
+          const cut = result.truncated ? ` \u672C\u6B21\u6B63\u6587\u8FBE\u5230 ${maxChars} \u5B57\u4E0A\u9650\uFF0C\u6700\u540E\u4E00\u6761\u88AB\u622A\u65AD\uFF1B\u8C03\u5927 max_chars \u540E\u91CD\u8BFB\uFF08\u4E0A\u9650 ${MAX_READ_CHARS} \u5B57\uFF09\u3002` : "";
+          note = `${syncNote} ${centered}\u5171 ${total} \u6761${role === "all" ? "" : "\uFF08\u6309\u5F53\u524D\u89D2\u8272\u7B5B\u9009\u540E\uFF09"}\uFF0C${range}\uFF08${ordinal}\uFF09${next}\u3002${cut}`;
+        } else if (total === 0) {
+          note = `${syncNote} \u8FD9\u4E2A\u4F1A\u8BDD${role === "all" ? "" : "\u6309\u5F53\u524D\u89D2\u8272\u7B5B\u9009\u540E"}\u6CA1\u6709\u53EF\u663E\u793A\u7684\u6D88\u606F\u3002`;
+        } else {
+          note = `${syncNote} \u5171 ${total} \u6761\uFF0Coffset=${result.offset} \u5DF2\u8D85\u51FA\u8303\u56F4\u3002`;
+        }
         return {
           note,
           found: true,
           total,
+          offset: result.offset,
+          next_offset: result.nextOffset,
+          truncated: result.truncated,
+          chars: result.chars,
           session_id: shortId(found.session_id) || found.key,
           title: found.title || "\uFF08\u65E0\u6807\u9898\uFF09",
           cwd: found.cwd || "",
           messages: rows.map((m) => ({
             role: m.role,
             time: fmtTime(m.time),
-            text: m.text
+            text: m.text,
+            message_no: m.ordinal
           })),
           candidates: []
         };

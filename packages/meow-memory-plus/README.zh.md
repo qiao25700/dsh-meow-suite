@@ -13,7 +13,8 @@
 - **首轮注入** —— 每个会话的第一条用户消息前面挂一小段快照（soul/user/rules + 项目导引），模型一上来就有上下文。
 - **每消息关键词命中** —— 每条新消息都跟已存 `keywords` 打分，最相关的按字符预算注入。
 - **工具** —— `memory_remember`、`memory_search`、`memory_project`、`memory_read`、`memory_update`、
-  `memory_find_similar`、`memory_dream`。
+  `memory_find_similar`、`memory_dream`，以及检索历史会话原文的 `memory_session_search` /
+  `memory_session_read`。
 - **梦境整理** —— 窗口空闲时把碎记忆压成原子条目、话题和项目总结，带峰时抑制与租约恢复。
 - **对缓存友好的提示词布局** —— system prompt 保持静态，动态内容进用户消息。
 
@@ -29,6 +30,22 @@
 6. **写入三分类** —— `memory_remember` 返回 `new` / `noop` / `patch`：同归属、同重要性、同过期、同关键词的重述算
    no-op，不再白改一次时间戳。
 7. **RRF 工具函数** —— `rrfFill()`（倒数排名融合，把两路排序按名次合并）。
+8. **跨会话原文检索** —— 只读扫描 `$DSH_HOME/sessions`，把真实的用户/助手正文写进本机
+   `$DSH_HOME/data/session-index.sqlite`；启动后、每 5 分钟、每次工具调用前（5 秒节流）自动增量同步，
+   源会话文件只读，找不到会话目录时保留旧索引。
+
+## 跨会话检索（0.1.3）
+
+- **索引** —— 3 字以上的词走 trigram FTS，两个字的字母/数字词走 bigram FTS；单字或带标点的两字词退回
+  LIKE。空格分隔的多个词取交集，BM25 分数相加。
+- **`memory_session_search`** —— 支持 `role`、`after` / `before`（`YYYY-MM-DD` 表示北京时间整天，也接受
+  带时区的 ISO 时间）、`dir`（工作目录子串）、`per_session`（默认 2，防止长会话霸榜）、`limit` /
+  `offset`；返回 `total`、`next_offset`、`per_session`，每条命中带 `message_no`（整会话里的序号）。
+- **`memory_session_read`** —— 支持 `around`（传 `message_no`，自动取它前后的窗口，此时忽略 `offset`）
+  和 `max_chars`（默认 30000，上限 200000）。超出预算会截断并明确提示，同时返回 `truncated`、`chars`、
+  `offset`、`next_offset`，每条消息带 `message_no`。
+- **旧库迁移** —— 0.1.2 的索引库第一次用新版打开时会自动补 `terms` 列、回填词项并重建两套 FTS 索引。
+  已知上限：单条消息只存前 20000 字；会话文件一变就整会话重解析（按文件大小 + 修改时间判断变化）。
 
 ## 安装
 
@@ -40,7 +57,7 @@ dsh plugin --profile <profile> add meow-memory-plus
 
 ```bash
 npm pack
-dsh plugin --profile <profile> add ./meow-memory-plus-0.1.1.tgz
+dsh plugin --profile <profile> add ./meow-memory-plus-0.1.3.tgz
 ```
 
 装完重启 DSH。插件首次运行自己建库；从 `meow-memory` 迁过来不用做任何迁移，配置指向同一个工作区就会接上原来的库。
@@ -60,7 +77,7 @@ dsh plugin --profile <profile> add ./meow-memory-plus-0.1.1.tgz
 ```bash
 npm install
 npm run build     # esbuild -> lib/index.js
-npm test          # 通用冒烟测试：存储 + 排序，不需要宿主，不含个人数据
+npm test          # 通用冒烟测试 + 会话索引测试，不需要宿主，不含个人数据
 ```
 
 ## 协议

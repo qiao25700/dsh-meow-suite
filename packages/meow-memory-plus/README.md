@@ -39,6 +39,25 @@ everything listed under [What this fork adds](#what-this-fork-adds) is new.
 6. **Write-side triage** — `memory_remember` returns `new` / `noop` / `patch`: a re-statement with the same scope,
    importance, expiry and keywords is a no-op instead of a pointless update that bumps timestamps.
 7. **RRF helper** — `rrfFill()` (reciprocal rank fusion, 倒数排名融合) for blending two ranked lists.
+8. **Cross-session history search** — a read-only projection of real user/assistant text from
+   `$DSH_HOME/sessions` into `$DSH_HOME/data/session-index.sqlite`, shared by
+   `memory_session_search` and `memory_session_read`; synced at startup, every 5 minutes and before each
+   tool call (5 s throttle). Source session files are never modified.
+
+## Cross-session search (0.1.3)
+
+- **Indexing** — messages are split into trigram FTS for 3+ character terms and bigram FTS for
+  two-character letters/digits; single characters and two-character terms with punctuation use LIKE.
+  Multiple space-separated terms are intersected, with BM25 scores summed.
+- **`memory_session_search`** — accepts `role`, `after` / `before` (`YYYY-MM-DD` means the whole day in
+  Beijing time; timezone-aware ISO timestamps also work), `dir` (cwd substring), `per_session` (default 2),
+  `limit` and `offset`. Returns `total`, `next_offset`, `per_session` and a `message_no` per hit.
+- **`memory_session_read`** — accepts `around` (a `message_no`; ignored `offset` and centres a window on
+  that message) and `max_chars` (default 30000, cap 200000). Oversized replies are truncated with an
+  explicit marker and report `truncated`, `chars`, `offset`, `next_offset` and each message's `message_no`.
+- **Migration** — an existing 0.1.2 index database is upgraded on first open (new `terms` column,
+  backfill, FTS rebuild). Known limits: each stored message keeps its first 20000 characters, and a
+  changed session file is re-parsed as a whole (change detection is size + mtime).
 
 ## Install
 
@@ -50,7 +69,7 @@ Or install the packed tarball from this repo:
 
 ```bash
 npm pack
-dsh plugin --profile <profile> add ./meow-memory-plus-0.1.1.tgz
+dsh plugin --profile <profile> add ./meow-memory-plus-0.1.3.tgz
 ```
 
 Then restart DSH. The plugin creates its database on first use; no migration from `meow-memory` is required —

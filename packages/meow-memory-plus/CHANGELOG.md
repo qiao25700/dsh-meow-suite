@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.1.3
+
+### Cross-session search improvements
+
+- Added a bigram FTS index (`messages_terms_fts`) for two-character letters/digits terms; single
+  characters and two-character terms with punctuation still fall back to LIKE. Queries mixing
+  trigram and bigram terms intersect in memory and add their BM25 scores.
+- `memory_session_search` now accepts `after` / `before` (date-only values use Beijing time and
+  cover the whole day; ISO timestamps with a timezone are also accepted), `dir` (cwd substring),
+  `per_session` (default 2, so one long session cannot fill the result list), `offset` and
+  `next_offset` / `total` metadata. Every hit returns `message_no`, its 1-based position in the
+  whole session.
+- `memory_session_read` accepts `around` (center a window on a `message_no`, ignoring `offset`)
+  and `max_chars` (default 30000, cap 200000). Oversized output is cut at the budget with an
+  explicit truncation marker; results report `offset`, `next_offset`, `truncated`, `chars` and
+  each message's `message_no`.
+- Existing 0.1.2 index databases migrate automatically on first open: the `terms` column is
+  added, existing rows are backfilled, and both FTS tables are rebuilt. The public
+  `searchMessages` / `readMessages` helpers gained the new optional fields without breaking old
+  callers.
+- Tests: `tests/session-index.test.mjs` now covers bigram terms, mixed-term intersection,
+  time/dir/per-session filters, pagination metadata, `around` with role filters, character-budget
+  truncation and migration of a 0.1.2-shaped database.
+
 ## 0.1.2
 
 ### Cross-session history

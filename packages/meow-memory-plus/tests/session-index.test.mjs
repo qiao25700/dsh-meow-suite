@@ -77,7 +77,9 @@ try {
   assert.equal(stats.messages, 3);
   assert.deepEqual(stats.byRole, { user: 2, assistant: 1 });
 
-  // --- search: FTS trigram for >= 3 chars, LIKE fallback for short terms, role filter ---
+  // --- search: trigram FTS for >= 3 chars, bigram FTS for two chars, LIKE fallback for single chars ---
+  assert.equal(M.bigramTerms('蓝鲸每天吃四吨磷虾'), '蓝鲸 鲸每 每天 天吃 吃四 四吨 吨磷 磷虾');
+  assert.equal(M.bigramTerms('Hello 世界'), 'he el ll lo 世界');
   const hits = M.searchMessages(db, { query: '记忆插件' });
   assert.equal(hits.length, 2);
   assert.ok(hits.some((h) => h.role === 'user' && h.snippet.includes('【记忆插件】')));
@@ -85,9 +87,19 @@ try {
   assert.equal(assistantHits.length, 1);
   assert.equal(assistantHits[0].role, 'assistant');
   const shortHits = M.searchMessages(db, { query: '蓝鲸' });
-  assert.equal(shortHits.length, 1, 'two-character query uses LIKE fallback');
+  assert.equal(shortHits.length, 1, 'two-character query is answered by the bigram index');
   assert.equal(shortHits[0].role, 'user');
+  assert.equal(
+    db.prepare('SELECT count(*) AS n FROM messages_terms_fts WHERE messages_terms_fts MATCH ?').get('"蓝鲸"').n,
+    1,
+    'messages_terms_fts really contains the bigram tokens',
+  );
+  const singleHits = M.searchMessages(db, { query: '虾' });
+  assert.equal(singleHits.length, 1, 'single-character query still falls back to LIKE');
+  assert.ok(singleHits[0].snippet.includes('【虾】'));
   assert.equal(M.searchMessages(db, { query: '记忆插件 同步' }).length, 1, 'space-separated terms are ANDed');
+  assert.equal(M.searchMessages(db, { query: '记忆插件 蓝鲸' }).length, 0, 'trigram + bigram terms intersect');
+  assert.equal(M.searchMessages(db, { query: '插件 同步' }).length, 1, 'two bigram terms intersect');
   assert.throws(() => M.searchMessages(db, { query: '   ' }), /查询词不能为空/);
 
   // --- resolve + read/pagination/role filter ---
@@ -104,6 +116,24 @@ try {
   assert.equal(onlyUser.total, 2);
   assert.equal(onlyUser.rows.length, 1);
   assert.equal(onlyUser.rows[0].role, 'user');
+  assert.deepEqual(all.rows.map((m) => m.ordinal), [1, 2], 'ordinal is the 1-based position in the whole session');
+  const near = M.readMessages(db, resolved.found.key, { limit: 2, around: 2 });
+  assert.equal(near.total, 3);
+  assert.deepEqual(near.rows.map((m) => m.ordinal), [2, 3]);
+  assert.equal(near.offset, 1);
+  const nearUser = M.readMessages(db, resolved.found.key, { limit: 1, role: 'user', around: 3 });
+  assert.equal(nearUser.total, 2);
+  assert.equal(nearUser.rows.length, 1);
+  assert.equal(nearUser.rows[0].role, 'user');
+  assert.equal(nearUser.rows[0].ordinal, 3);
+  assert.throws(() => M.readMessages(db, resolved.found.key, { around: 4 }), /超出范围/);
+  assert.throws(() => M.readMessages(db, resolved.found.key, { around: 0 }), /around 必须/);
+  const cut = M.readMessages(db, resolved.found.key, { limit: 2, maxChars: 10 });
+  assert.equal(cut.truncated, true);
+  assert.equal(cut.chars, 10);
+  assert.equal(cut.rows.length, 1);
+  assert.equal(cut.nextOffset, 1);
+  assert.match(cut.rows[0].text, /本次输出截断/);
 
   // --- changed file is re-indexed (size changes) ---
   baseEvents.push({ type: 'user/message', seq: 7, time: 1700000004000, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '第三轮聊到了跨会话索引' }] } });
@@ -112,7 +142,9 @@ try {
   assert.equal(r3.updated, 1);
   assert.equal(r3.messages, 4);
   assert.equal(r3.totalMessages, 4);
-  assert.equal(M.searchMessages(db, { query: '跨会话索引' }).length, 1);
+  const latestHit = M.searchMessages(db, { query: '跨会话索引' });
+  assert.equal(latestHit.length, 1);
+  assert.equal(latestHit[0].ordinal, 4);
 
   // --- missing root keeps the old index (must not delete rows) ---
   const rMissing = await M.syncSessionIndex(db, { root: join(dir, 'no-such-sessions') });
@@ -150,19 +182,45 @@ try {
   const searchTool = tools[0];
   const searchOut = await searchTool.execute({ query: '记忆插件', limit: 5 }, {});
   assert.equal(searchOut.hits.length, 2);
+  assert.equal(searchOut.total, 2);
+  assert.equal(searchOut.next_offset, null);
+  assert.equal(searchOut.per_session, 2);
   assert.equal(searchOut.hits[0].session_id, 'bbb222');
   assert.equal(searchOut.hits[0].title, '测试会话');
   assert.match(searchOut.note, /索引已自动同步到最新/);
   const rendered = searchTool.output.render({}, searchOut);
-  assert.ok(rendered[0].text.includes('memory_session_read(session_id="bbb222")'));
+  assert.match(rendered[0].text, /memory_session_read\(session_id="bbb222", around=\d+\)/);
+  const pagedSearch = await searchTool.execute({ query: '记忆插件', limit: 1 }, {});
+  assert.equal(pagedSearch.hits.length, 1);
+  assert.equal(pagedSearch.total, 2);
+  assert.equal(pagedSearch.next_offset, 1);
+  const cappedSearch = await searchTool.execute({ query: '记忆插件', limit: 5, per_session: 1 }, {});
+  assert.equal(cappedSearch.hits.length, 1);
+  assert.equal(cappedSearch.total, 2);
+  assert.equal(cappedSearch.next_offset, null);
+  const filteredSearch = await searchTool.execute({ query: '记忆插件', after: '2023-11-15', dir: 'demo' }, {});
+  assert.equal(filteredSearch.hits.length, 2);
+  const noneSearch = await searchTool.execute({ query: '记忆插件', dir: 'no-such-dir' }, {});
+  assert.equal(noneSearch.hits.length, 0);
+  assert.equal(noneSearch.total, 0);
 
   const readTool = tools[1];
   const readOut = await readTool.execute({ session_id: 'bbb222', limit: 2, offset: 1 }, {});
   assert.equal(readOut.found, true);
   assert.equal(readOut.total, 4);
   assert.equal(readOut.messages.length, 2);
+  assert.deepEqual(readOut.messages.map((m) => m.message_no), [2, 3]);
+  assert.equal(readOut.offset, 1);
+  assert.equal(readOut.next_offset, 3);
+  assert.equal(readOut.truncated, false);
   assert.match(readOut.note, /索引刚同步过/);
   assert.ok(readOut.messages[0].text.length > 0);
+  const aroundOut = await readTool.execute({ session_id: 'bbb222', around: 3, limit: 3 }, {});
+  assert.equal(aroundOut.found, true);
+  assert.deepEqual(aroundOut.messages.map((m) => m.message_no), [2, 3, 4]);
+  assert.equal(aroundOut.offset, 1);
+  assert.match(aroundOut.note, /以整会话第 3 条为中心/);
+  await assert.rejects(() => readTool.execute({ session_id: 'bbb222', around: 99 }, {}), /超出范围/);
   const ambiguous = await readTool.execute({ session_id: 'zzz' }, {});
   assert.equal(ambiguous.found, false);
   assert.equal(ambiguous.candidates.length, 0);
@@ -200,6 +258,137 @@ try {
   else process.env.DSH_SESSION_INDEX_ROOT = oldRoot;
   if (oldDb === undefined) delete process.env.DSH_SESSION_INDEX_DB;
   else process.env.DSH_SESSION_INDEX_DB = oldDb;
+
+  // --- 0.1.3：时间/目录/per_session 过滤、翻页、around 与旧库迁移 ---
+  const root4 = join(dir, 'sessions4');
+  const t = (s) => Date.parse(s);
+  const addSession = (rel, id, cwd, lines) => {
+    const folder = join(root4, rel, `session-${id}`);
+    mkdirSync(folder, { recursive: true });
+    const events = [
+      { type: 'session', id: `session-${id}`, cwd, createdAt: lines[0].time },
+      { type: 'session/title', data: { title: `第四组-${id}` } },
+    ];
+    lines.forEach((line, i) => {
+      const seq = i + 1;
+      if (line.role === 'user') {
+        events.push({ type: 'user/message', seq, time: line.time, data: { source: { kind: 'user' }, content: [{ type: 'text', text: line.text }] } });
+      } else {
+        events.push({ type: 'assistant/message', seq, time: line.time, data: { message: { content: [{ type: 'text', text: line.text }] } } });
+      }
+    });
+    writeFileSync(join(folder, 'session.jsonl'), events.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+  };
+  addSession('ws-red', 'ddd444', 'D:\\项目\\Alpha', [
+    { role: 'user', time: t('2026-01-01T12:00:00+08:00'), text: '苹果 香蕉 第一条 蓝莓派' },
+    { role: 'assistant', time: t('2026-01-02T12:00:00+08:00'), text: '苹果 樱桃 第二条' },
+    { role: 'user', time: t('2026-01-03T12:00:00+08:00'), text: '苹果 橙子 第三条' },
+    { role: 'assistant', time: t('2026-01-04T12:00:00+08:00'), text: '苹果 葡萄 第四条' },
+    { role: 'user', time: t('2026-01-05T12:00:00+08:00'), text: '苹果 柚子 第五条' },
+  ]);
+  addSession('ws-blue', 'eee555', 'D:\\项目\\Beta', [
+    { role: 'user', time: t('2026-01-01T20:00:00+08:00'), text: '苹果 便签' },
+    { role: 'assistant', time: t('2026-01-02T20:00:00+08:00'), text: '苹果 备注' },
+  ]);
+  const db4 = M.openSessionIndexDb(join(dir, 'data4', 'session-index.sqlite'));
+  try {
+    const sync4 = await M.syncSessionIndex(db4, { root: root4, yieldEvery: 1 });
+    assert.equal(sync4.totalSessions, 2);
+    assert.equal(sync4.totalMessages, 7);
+
+    const pageAll = M.searchMessagesPage(db4, { query: '苹果', limit: 10 });
+    assert.equal(pageAll.total, 7);
+    assert.equal(pageAll.rows.length, 4, 'default per-session cap keeps at most two messages from each session');
+    const perKey = new Map();
+    for (const row of pageAll.rows) perKey.set(row.key, (perKey.get(row.key) ?? 0) + 1);
+    assert.deepEqual([...perKey.values()].sort(), [2, 2]);
+    assert.equal(pageAll.nextOffset, null);
+
+    const page1 = M.searchMessagesPage(db4, { query: '苹果', limit: 2 });
+    assert.equal(page1.rows.length, 2);
+    assert.equal(page1.offset, 0);
+    assert.equal(page1.nextOffset, 2);
+    const page2 = M.searchMessagesPage(db4, { query: '苹果', limit: 2, offset: 2 });
+    assert.equal(page2.rows.length, 2);
+    assert.equal(page2.nextOffset, null);
+    const pageFar = M.searchMessagesPage(db4, { query: '苹果', limit: 2, offset: 99 });
+    assert.equal(pageFar.rows.length, 0);
+    assert.equal(pageFar.total, 7);
+    assert.equal(pageFar.nextOffset, null);
+
+    const capOne = M.searchMessagesPage(db4, { query: '苹果', limit: 10, perSession: 1 });
+    assert.equal(capOne.rows.length, 2);
+    assert.equal(new Set(capOne.rows.map((r) => r.key)).size, 2);
+    assert.equal(capOne.total, 7);
+
+    const day2 = M.searchMessagesPage(db4, { query: '苹果', limit: 10, after: '2026-01-02', before: '2026-01-02' });
+    assert.equal(day2.total, 2, 'YYYY-MM-DD is interpreted in Beijing time, both ends inclusive');
+    assert.ok(day2.rows.every((r) => r.time >= t('2026-01-02T00:00:00+08:00') && r.time <= t('2026-01-02T23:59:59.999+08:00')));
+    const day3to4 = M.searchMessagesPage(db4, { query: '苹果', limit: 10, after: '2026-01-03', before: '2026-01-04' });
+    assert.equal(day3to4.total, 2);
+    assert.throws(() => M.searchMessagesPage(db4, { query: '苹果', after: '2026-01-05', before: '2026-01-01' }), /after 不能晚于 before/);
+    assert.throws(() => M.searchMessagesPage(db4, { query: '苹果', after: '明天' }), /日期格式不对/);
+
+    const alpha = M.searchMessagesPage(db4, { query: '苹果', limit: 10, dir: 'alpha' });
+    assert.equal(alpha.total, 5);
+    assert.ok(alpha.rows.every((r) => r.session_id.includes('ddd444')));
+    const beta = M.searchMessagesPage(db4, { query: '苹果', limit: 10, dir: 'Beta' });
+    assert.equal(beta.total, 2);
+    assert.equal(M.searchMessagesPage(db4, { query: '苹果', dir: '不存在' }).total, 0);
+
+    const mixed = M.searchMessagesPage(db4, { query: '苹果 第五条', limit: 10 });
+    assert.equal(mixed.total, 1);
+    assert.equal(mixed.rows[0].ordinal, 5);
+    const single = M.searchMessagesPage(db4, { query: '莓', limit: 10 });
+    assert.equal(single.total, 1);
+    assert.equal(single.rows[0].ordinal, 1);
+    const fifth = M.searchMessages(db4, { query: '第五条' });
+    assert.equal(fifth[0].ordinal, 5);
+
+    const ddd = M.resolveSession(db4, 'ddd444').found;
+    assert.ok(ddd);
+    const windowed = M.readMessages(db4, ddd.key, { limit: 3, around: 3 });
+    assert.equal(windowed.total, 5);
+    assert.equal(windowed.offset, 1);
+    assert.deepEqual(windowed.rows.map((m) => m.ordinal), [2, 3, 4]);
+    assert.equal(windowed.rows[1].role, 'user');
+    assert.equal(windowed.nextOffset, 4);
+    const windowedUser = M.readMessages(db4, ddd.key, { limit: 1, role: 'user', around: 3 });
+    assert.equal(windowedUser.total, 3);
+    assert.equal(windowedUser.rows[0].ordinal, 3);
+    assert.equal(windowedUser.rows[0].role, 'user');
+    assert.throws(() => M.readMessages(db4, ddd.key, { around: 6 }), /超出范围/);
+    const cut4 = M.readMessages(db4, ddd.key, { limit: 2, maxChars: 5 });
+    assert.equal(cut4.truncated, true);
+    assert.equal(cut4.chars, 5);
+    assert.equal(cut4.rows.length, 1);
+    assert.ok(cut4.rows[0].text.startsWith('苹果 香蕉'));
+    assert.match(cut4.rows[0].text, /本次输出截断/);
+  } finally {
+    try { db4.close(); } catch { /* ignore */ }
+  }
+
+  // 模拟 0.1.2 的旧库（没有 terms 列与 bigram 索引）：打开后应自动迁移并补齐索引
+  const legacyFile = join(dir, 'data-legend', 'legacy.sqlite');
+  const legacyDb = M.openSessionIndexDb(legacyFile);
+  try {
+    await M.syncSessionIndex(legacyDb, { root: root2, yieldEvery: 1 });
+    legacyDb.exec('DROP TRIGGER messages_terms_ai; DROP TRIGGER messages_terms_ad; DROP TRIGGER messages_terms_au;');
+    legacyDb.exec('DROP TABLE messages_terms_fts;');
+    legacyDb.exec('ALTER TABLE messages DROP COLUMN terms;');
+  } finally {
+    legacyDb.close();
+  }
+  const migrated = M.openSessionIndexDb(legacyFile);
+  try {
+    const cols = migrated.prepare('PRAGMA table_info(messages)').all().map((c) => c.name);
+    assert.ok(cols.includes('terms'));
+    assert.equal(M.searchMessages(migrated, { query: '蓝鲸' }).length, 1, 'migrated old rows are searchable by two-char terms');
+    assert.equal(M.searchMessages(migrated, { query: '插件' }).length, 2, 'trigram FTS survives migration');
+    assert.match(migrated.prepare("SELECT terms FROM messages WHERE text LIKE '%蓝鲸%'").get().terms, /蓝鲸/);
+  } finally {
+    migrated.close();
+  }
 
   console.log('session-index ok');
 } finally {
