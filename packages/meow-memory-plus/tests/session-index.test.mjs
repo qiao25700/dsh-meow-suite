@@ -1,9 +1,11 @@
 // Session-index tests: pure module + tool execution, no DSH host required.
 import { build } from 'esbuild';
-import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
+import { zstdCompressSync } from 'node:zlib';
 import assert from 'node:assert/strict';
 
 const dir = mkdtempSync(join(tmpdir(), 'meow-session-index-test-'));
@@ -57,6 +59,8 @@ try {
   assert.equal(parsed.meta.id, 'session-aaa111');
   assert.equal(parsed.meta.title, '测试会话');
   assert.ok(parsed.messages.every((m) => !m.text.includes('系统注入') && !m.text.includes('思考过程') && !m.text.includes('fish-memory')));
+  assert.throws(() => M.parseSession('{"type":"session"}\n{坏行\n'), /会话 JSONL 第 2 行解析失败/, 'a malformed JSONL line fails the whole file');
+  assert.throws(() => M.parseSession('null\n'), /不是有效事件/, 'a non-object JSONL line fails the whole file');
 
   // --- first sync / incremental ---
   const dbFile = join(dir, 'data', 'session-index.sqlite');
@@ -67,6 +71,7 @@ try {
   assert.equal(r1.messages, 3);
   assert.equal(r1.totalSessions, 1);
   assert.equal(r1.totalMessages, 3);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, M.SESSION_INDEX_SCHEMA_VERSION);
   const r2 = await M.syncSessionIndex(db, { root });
   assert.equal(r2.skipped, 1, 'unchanged file is skipped by size + mtime');
   assert.equal(r2.messages, 0);
@@ -153,6 +158,24 @@ try {
   assert.equal(rMissing.totalSessions, 1);
   assert.equal(rMissing.totalMessages, 4);
 
+  // --- 0.1.5: incomplete directory scan / empty root keeps old index (must not prune) ---
+  const rPartial = await M.syncSessionIndex(db, {
+    root,
+    walk: () => ({ files: [], incomplete: true, rootEmpty: false }),
+  });
+  assert.equal(rPartial.incomplete, true);
+  assert.equal(rPartial.removed, 0);
+  assert.equal(rPartial.totalSessions, 1);
+  assert.equal(rPartial.totalMessages, 4);
+  const emptyRoot = join(dir, 'empty-sessions');
+  mkdirSync(emptyRoot, { recursive: true });
+  const rEmptyRoot = await M.syncSessionIndex(db, { root: emptyRoot });
+  assert.equal(rEmptyRoot.incomplete, true);
+  assert.equal(rEmptyRoot.files, 0);
+  assert.equal(rEmptyRoot.removed, 0);
+  assert.equal(rEmptyRoot.totalSessions, 1);
+  assert.equal(rEmptyRoot.totalMessages, 4);
+
   // --- deleting a session file drops its rows on the next sync ---
   unlinkSync(file);
   const r4 = await M.syncSessionIndex(db, { root });
@@ -166,6 +189,15 @@ try {
   const root2 = join(dir, 'sessions2');
   const ws2 = join(root2, 'ws-b', 'session-bbb222');
   mkdirSync(ws2, { recursive: true });
+  // 真实目录遍历里某个子目录读不了：其余文件照常返回，但必须标 incomplete
+  const scan2 = M.walkSessions(root2, (d) => {
+    if (d === ws2) throw new Error('模拟子目录读不了');
+    return readdirSync(d, { withFileTypes: true });
+  });
+  assert.ok(scan2);
+  assert.equal(scan2.incomplete, true);
+  assert.equal(scan2.rootEmpty, false);
+  assert.equal(scan2.files.length, 0);
   const events2 = baseEvents.map((e, i) => (i === 0 ? { ...e, id: 'session-bbb222' } : e));
   writeFileSync(join(ws2, 'session.jsonl'), events2.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
   const oldRoot = process.env.DSH_SESSION_INDEX_ROOT;
@@ -179,6 +211,7 @@ try {
   assert.deepEqual(tools[0].parameters.required, ['query']);
   assert.deepEqual(tools[1].parameters.required, ['session_id']);
   assert.equal(tools[2].parameters.required, undefined);
+  assert.ok(tools.every((tool) => tool.description.includes(M.HISTORY_REFERENCE_NOTICE)), 'all three tool descriptions carry the history boundary notice');
 
   const searchTool = tools[0];
   const searchOut = await searchTool.execute({ query: '记忆插件', limit: 5 }, {});
@@ -189,8 +222,10 @@ try {
   assert.equal(searchOut.hits[0].session_id, 'bbb222');
   assert.equal(searchOut.hits[0].title, '测试会话');
   assert.match(searchOut.note, /索引已自动同步到最新/);
+  assert.ok(searchOut.note.includes(M.HISTORY_REFERENCE_NOTICE), 'search output carries the history boundary notice');
   const rendered = searchTool.output.render({}, searchOut);
   assert.match(rendered[0].text, /memory_session_read\(session_id="bbb222", around=\d+\)/);
+  assert.ok(rendered[0].text.includes(M.HISTORY_REFERENCE_NOTICE), 'rendered search output keeps the boundary notice');
   const pagedSearch = await searchTool.execute({ query: '记忆插件', limit: 1 }, {});
   assert.equal(pagedSearch.hits.length, 1);
   assert.equal(pagedSearch.total, 2);
@@ -215,6 +250,7 @@ try {
   assert.equal(readOut.next_offset, 3);
   assert.equal(readOut.truncated, false);
   assert.match(readOut.note, /索引刚同步过/);
+  assert.ok(readOut.note.includes(M.HISTORY_REFERENCE_NOTICE), 'read output carries the history boundary notice');
   assert.ok(readOut.messages[0].text.length > 0);
   const aroundOut = await readTool.execute({ session_id: 'bbb222', around: 3, limit: 3 }, {});
   assert.equal(aroundOut.found, true);
@@ -225,6 +261,7 @@ try {
   const ambiguous = await readTool.execute({ session_id: 'zzz' }, {});
   assert.equal(ambiguous.found, false);
   assert.equal(ambiguous.candidates.length, 0);
+  assert.ok(ambiguous.note.includes(M.HISTORY_REFERENCE_NOTICE), 'not-found read output also carries the boundary notice');
   const listTool = tools[2];
   const listOut = await listTool.execute({ limit: 5 }, {});
   assert.equal(listOut.total, 1);
@@ -237,8 +274,10 @@ try {
   assert.equal(listOut.sessions[0].latest, '第三轮聊到了跨会话索引');
   assert.equal(listOut.sessions[0].latest_role, 'user');
   assert.match(listOut.note, /索引/);
+  assert.ok(listOut.note.includes(M.HISTORY_REFERENCE_NOTICE), 'list output carries the history boundary notice');
   const listRendered = listTool.output.render({}, listOut);
   assert.match(listRendered[0].text, /memory_session_read\(session_id="bbb222"\)/);
+  assert.ok(listRendered[0].text.includes(M.HISTORY_REFERENCE_NOTICE), 'rendered list output keeps the boundary notice');
   const listEmptyPage = await listTool.execute({ limit: 1, offset: 1 }, {});
   assert.equal(listEmptyPage.total, 1);
   assert.equal(listEmptyPage.sessions.length, 0);
@@ -438,18 +477,143 @@ try {
     legacyDb.exec('DROP TRIGGER messages_terms_ai; DROP TRIGGER messages_terms_ad; DROP TRIGGER messages_terms_au;');
     legacyDb.exec('DROP TABLE messages_terms_fts;');
     legacyDb.exec('ALTER TABLE messages DROP COLUMN terms;');
+    legacyDb.exec('PRAGMA user_version = 0;');
   } finally {
     legacyDb.close();
   }
-  const migrated = M.openSessionIndexDb(legacyFile);
+  let migrated = M.openSessionIndexDb(legacyFile);
   try {
     const cols = migrated.prepare('PRAGMA table_info(messages)').all().map((c) => c.name);
     assert.ok(cols.includes('terms'));
+    assert.equal(migrated.prepare('PRAGMA user_version').get().user_version, 1, 'migration records its schema version');
     assert.equal(M.searchMessages(migrated, { query: '蓝鲸' }).length, 1, 'migrated old rows are searchable by two-char terms');
     assert.equal(M.searchMessages(migrated, { query: '插件' }).length, 2, 'trigram FTS survives migration');
     assert.match(migrated.prepare("SELECT terms FROM messages WHERE text LIKE '%蓝鲸%'").get().terms, /蓝鲸/);
   } finally {
     migrated.close();
+  }
+
+  // 模拟旧迁移 ALTER 已提交、但回填前中断：terms 列在且全为 NULL、user_version 仍是 0
+  let raw = new DatabaseSync(legacyFile);
+  try {
+    raw.exec('DROP TRIGGER messages_terms_ai; DROP TRIGGER messages_terms_ad; DROP TRIGGER messages_terms_au;');
+    raw.exec('DROP TABLE messages_terms_fts;');
+    raw.exec('ALTER TABLE messages DROP COLUMN terms;');
+    raw.exec('PRAGMA user_version = 0;');
+    raw.exec('ALTER TABLE messages ADD COLUMN terms TEXT;');
+  } finally {
+    raw.close();
+  }
+  migrated = M.openSessionIndexDb(legacyFile);
+  try {
+    assert.equal(migrated.prepare('PRAGMA user_version').get().user_version, 1);
+    assert.equal(Number(migrated.prepare('SELECT count(*) AS n FROM messages WHERE terms IS NULL').get().n), 0, 'NULL terms are backfilled on reopen');
+    assert.equal(M.searchMessages(migrated, { query: '蓝鲸' }).length, 1, 'two-char search works after resuming a half-done migration');
+    assert.equal(M.searchMessages(migrated, { query: '插件' }).length, 2);
+  } finally {
+    migrated.close();
+  }
+
+  // 模拟回填已做完、但 terms FTS 表没建/没重建或版本号没写：user_version=0 时必须重做
+  raw = new DatabaseSync(legacyFile);
+  try {
+    raw.exec('DROP TRIGGER messages_terms_ai; DROP TRIGGER messages_terms_ad; DROP TRIGGER messages_terms_au;');
+    raw.exec('DROP TABLE messages_terms_fts;');
+    raw.exec('PRAGMA user_version = 0;');
+  } finally {
+    raw.close();
+  }
+  migrated = M.openSessionIndexDb(legacyFile);
+  try {
+    assert.equal(migrated.prepare('PRAGMA user_version').get().user_version, 1);
+    assert.equal(M.searchMessages(migrated, { query: '蓝鲸' }).length, 1, 'missing terms FTS is rebuilt when user_version says migration is unfinished');
+    assert.equal(M.searchMessages(migrated, { query: '插件' }).length, 2);
+  } finally {
+    migrated.close();
+  }
+
+  // --- 0.1.5: corrupt zstd / corrupt JSONL keeps the old index, then retries after repair ---
+  const root5 = join(dir, 'sessions5');
+  const ws5 = join(root5, 'ws-e', 'session-fff666');
+  mkdirSync(ws5, { recursive: true });
+  const zstdFile = join(ws5, 'session.v4.jsonl.zstd');
+  const events5a = [
+    { type: 'session', id: 'session-fff666', cwd: 'D:\\demo5', createdAt: t('2026-02-01T00:00:00+08:00') },
+    { type: 'session/title', data: { title: 'zstd 测试' } },
+    { type: 'user/message', seq: 1, time: t('2026-02-01T00:01:00+08:00'), data: { source: { kind: 'user' }, content: [{ type: 'text', text: '可靠落盘 第一条' }] } },
+  ];
+  const plain5a = events5a.map((e) => JSON.stringify(e)).join('\n') + '\n';
+  const compressed5a = zstdCompressSync(Buffer.from(plain5a, 'utf8'));
+  writeFileSync(zstdFile, compressed5a);
+  const db5 = M.openSessionIndexDb(join(dir, 'data5', 'session-index.sqlite'));
+  try {
+    const okZstd = await M.syncSessionIndex(db5, { root: root5, yieldEvery: 1 });
+    assert.equal(okZstd.failed, 0);
+    assert.equal(okZstd.indexed, 1);
+    assert.equal(M.searchMessages(db5, { query: '可靠落盘' }).length, 1);
+
+    // 半截 zstd（模拟正在写入）：整个文件失败，旧索引不能丢
+    writeFileSync(zstdFile, compressed5a.subarray(0, compressed5a.length - 5));
+    const brokenZstd = await M.syncSessionIndex(db5, { root: root5 });
+    assert.equal(brokenZstd.failed, 1);
+    assert.equal(brokenZstd.removed, 0);
+    assert.equal(brokenZstd.totalSessions, 1);
+    assert.equal(M.searchMessages(db5, { query: '可靠落盘' }).length, 1, 'old index survives a truncated zstd file');
+
+    // 修好后换成新关键词：必须重新解析并更新，不能被失败时保留的旧水位跳过
+    const repairedText = '修复后的会话包含 紫菜包饭 关键词';
+    const repairedEvents = [
+      { type: 'session', id: 'session-fff666', cwd: 'D:\\demo5', createdAt: t('2026-02-01T00:00:00+08:00') },
+      { type: 'session/title', data: { title: 'zstd 修复' } },
+      { type: 'user/message', seq: 1, time: t('2026-02-01T00:02:00+08:00'), data: { source: { kind: 'user' }, content: [{ type: 'text', text: repairedText }] } },
+    ];
+    writeFileSync(zstdFile, zstdCompressSync(Buffer.from(repairedEvents.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8')));
+    const fixedZstd = await M.syncSessionIndex(db5, { root: root5 });
+    assert.equal(fixedZstd.failed, 0);
+    assert.equal(fixedZstd.updated, 1);
+    assert.equal(M.searchMessages(db5, { query: '紫菜包饭' }).length, 1);
+    assert.equal(M.searchMessages(db5, { query: '可靠落盘' }).length, 0, 'old rows were replaced after a successful re-index');
+  } finally {
+    db5.close();
+  }
+
+  const root6 = join(dir, 'sessions6');
+  const ws6 = join(root6, 'ws-f', 'session-ggg777');
+  mkdirSync(ws6, { recursive: true });
+  const plainFile = join(ws6, 'session.jsonl');
+  const events6a = [
+    { type: 'session', id: 'session-ggg777', cwd: 'D:\\demo6', createdAt: t('2026-02-02T00:00:00+08:00') },
+    { type: 'user/message', seq: 1, time: t('2026-02-02T00:01:00+08:00'), data: { source: { kind: 'user' }, content: [{ type: 'text', text: '旧内容 酸菜鱼' }] } },
+  ];
+  const text6a = events6a.map((e) => JSON.stringify(e)).join('\n') + '\n';
+  writeFileSync(plainFile, text6a);
+  const db6 = M.openSessionIndexDb(join(dir, 'data6', 'session-index.sqlite'));
+  try {
+    const okJson = await M.syncSessionIndex(db6, { root: root6 });
+    assert.equal(okJson.indexed, 1);
+    assert.equal(M.searchMessages(db6, { query: '酸菜鱼' }).length, 1);
+
+    writeFileSync(plainFile, text6a + '{"type":"user/message", 坏行\n');
+    const logs6 = [];
+    const brokenJson = await M.syncSessionIndex(db6, { root: root6, log: (m) => logs6.push(m) });
+    assert.equal(brokenJson.failed, 1);
+    assert.equal(brokenJson.removed, 0);
+    assert.equal(brokenJson.totalSessions, 1);
+    assert.equal(M.searchMessages(db6, { query: '酸菜鱼' }).length, 1, 'old index survives a malformed JSONL line');
+    assert.ok(logs6.some((m) => /会话 JSONL 第 3 行解析失败/.test(m)), 'failure log names the malformed line');
+
+    const events6b = [
+      { type: 'session', id: 'session-ggg777', cwd: 'D:\\demo6', createdAt: t('2026-02-02T00:01:00+08:00') },
+      { type: 'user/message', seq: 1, time: t('2026-02-02T00:02:00+08:00'), data: { source: { kind: 'user' }, content: [{ type: 'text', text: '新内容 麻婆豆腐' }] } },
+    ];
+    writeFileSync(plainFile, events6b.map((e) => JSON.stringify(e)).join('\n') + '\n');
+    const fixedJson = await M.syncSessionIndex(db6, { root: root6 });
+    assert.equal(fixedJson.failed, 0);
+    assert.equal(fixedJson.updated, 1);
+    assert.equal(M.searchMessages(db6, { query: '麻婆豆腐' }).length, 1);
+    assert.equal(M.searchMessages(db6, { query: '酸菜鱼' }).length, 0);
+  } finally {
+    db6.close();
   }
 
   console.log('session-index ok');

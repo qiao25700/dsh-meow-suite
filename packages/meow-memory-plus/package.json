@@ -1,6 +1,6 @@
 {
   "name": "meow-memory-plus",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Cross-session project memory for DeepSeek Harness, with bitemporal as-of queries, retrieval-gate hits, hybrid BM25+vector ranking and dream consolidation (fork of meow-memory 0.35.0).",
   "keywords": [
     "deepseek-harness",
