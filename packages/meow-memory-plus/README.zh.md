@@ -14,7 +14,7 @@
 - **每消息关键词命中** —— 每条新消息都跟已存 `keywords` 打分，最相关的按字符预算注入。
 - **工具** —— `memory_remember`、`memory_search`、`memory_project`、`memory_read`、`memory_update`、
   `memory_find_similar`、`memory_dream`，以及检索历史会话原文的 `memory_session_search` /
-  `memory_session_read`。
+  `memory_session_read` 和按时间浏览最近会话的 `memory_session_list`。
 - **梦境整理** —— 窗口空闲时把碎记忆压成原子条目、话题和项目总结，带峰时抑制与租约恢复。
 - **对缓存友好的提示词布局** —— system prompt 保持静态，动态内容进用户消息。
 
@@ -34,8 +34,13 @@
    `$DSH_HOME/data/session-index.sqlite`；启动后、每 5 分钟、每次工具调用前（5 秒节流）自动增量同步，
    源会话文件只读，找不到会话目录时保留旧索引。
 
-## 跨会话检索（0.1.3）
+## 跨会话检索（0.1.4）
 
+- **`memory_session_list`** —— 不需要关键词，按最后活动时间倒序列出有内容的会话，返回标题、时间、
+  工作目录、消息数、第一条主人消息（`opening`）和最后一条消息（`latest` / `latest_role`）的摘录。
+  支持 `after` / `before`（按最后活动时间过滤，`YYYY-MM-DD` 表示北京时间整天）、`dir`、`limit`
+  （默认 10，最多 50）和 `offset` 翻页，返回 `total`、`next_offset`。找不到关键词时先看它，再用
+  `memory_session_read` 读全文。
 - **索引** —— 3 字以上的词走 trigram FTS，两个字的字母/数字词走 bigram FTS；单字或带标点的两字词退回
   LIKE。空格分隔的多个词取交集，BM25 分数相加。
 - **`memory_session_search`** —— 支持 `role`、`after` / `before`（`YYYY-MM-DD` 表示北京时间整天，也接受
@@ -57,7 +62,7 @@ dsh plugin --profile <profile> add meow-memory-plus
 
 ```bash
 npm pack
-dsh plugin --profile <profile> add ./meow-memory-plus-0.1.3.tgz
+dsh plugin --profile <profile> add ./meow-memory-plus-0.1.4.tgz
 ```
 
 装完重启 DSH。插件首次运行自己建库；从 `meow-memory` 迁过来不用做任何迁移，配置指向同一个工作区就会接上原来的库。

@@ -651,6 +651,114 @@ export function searchMessages(
   return searchMessagesPage(db, options).rows
 }
 
+export interface SessionListRow {
+  key: string
+  session_id: string | null
+  title: string | null
+  cwd: string | null
+  /** 最后一次活动时间：最后一条消息的时间，没有消息时间时退回会话创建时间。 */
+  time: number | null
+  message_count: number
+  /** 第一条主人消息的摘录。 */
+  opening: string
+  /** 最后一条消息的摘录。 */
+  latest: string
+  latest_role: 'user' | 'assistant' | null
+}
+
+export interface SessionListOptions {
+  limit?: number
+  offset?: number
+  /** 只列不早于这个时间的会话（YYYY-MM-DD 按北京时间当天 00:00，或毫秒时间戳）。 */
+  after?: string | number
+  /** 只列不晚于这个时间的会话（YYYY-MM-DD 按北京时间当天 23:59:59.999，或毫秒时间戳）。 */
+  before?: string | number
+  /** 只看工作目录包含这段文字的会话（子串匹配，不区分 ASCII 大小写）。 */
+  dir?: string
+}
+
+export interface SessionListPage {
+  rows: SessionListRow[]
+  total: number
+  offset: number
+  nextOffset: number | null
+}
+
+function clipPreview(text: string, max = 140): string {
+  const flat = String(text ?? '').replace(/\s+/g, ' ').trim()
+  const chars = [...flat]
+  return chars.length <= max ? flat : chars.slice(0, max).join('') + '…'
+}
+
+/**
+ * 按最后活动时间倒序列出有内容的会话，供「没有关键词、只想看看最近聊了什么」时浏览。
+ * 摘要只取首条主人消息和最后一条消息，完整原文仍通过 memory_session_read 按需读取。
+ */
+export function listSessionsPage(
+  db: DatabaseSync,
+  { limit = 10, offset = 0, after, before, dir }: SessionListOptions = {},
+): SessionListPage {
+  const n = Math.max(1, Math.min(50, Math.floor(Number(limit) || 10)))
+  const off = Math.max(0, Math.floor(Number(offset) || 0))
+  const afterMs = parseDateBound(after, 'start')
+  const beforeMs = parseDateBound(before, 'end')
+  if (afterMs !== undefined && beforeMs !== undefined && afterMs > beforeMs) {
+    throw new Error('after 不能晚于 before')
+  }
+  const conds = ['s.message_count > 0']
+  const params: Array<string | number> = []
+  const activity = 'coalesce(s.last_time, s.created_at, 0)'
+  if (afterMs !== undefined) {
+    conds.push(`${activity} >= ?`)
+    params.push(afterMs)
+  }
+  if (beforeMs !== undefined) {
+    conds.push(`${activity} <= ?`)
+    params.push(beforeMs)
+  }
+  if (typeof dir === 'string' && dir.trim()) {
+    conds.push("s.cwd LIKE ? ESCAPE '\\'")
+    params.push('%' + escapeLike(dir.trim()) + '%')
+  }
+  const where = ' WHERE ' + conds.join(' AND ')
+  const total = Number((db.prepare(`SELECT count(*) AS n FROM sessions s${where}`).get(...params) as { n: number }).n)
+  if (total === 0 || off >= total) {
+    return { rows: [], total, offset: off, nextOffset: null }
+  }
+  interface BaseRow {
+    key: string
+    session_id: string | null
+    title: string | null
+    cwd: string | null
+    activity: number | null
+    message_count: number
+  }
+  const base = db.prepare(`SELECT s.key, s.session_id, s.title, s.cwd, ${activity} AS activity, s.message_count
+    FROM sessions s${where}
+    ORDER BY activity DESC, s.key
+    LIMIT ? OFFSET ?`).all(...params, n, off) as unknown as BaseRow[]
+  const firstUser = db.prepare("SELECT text FROM messages WHERE key = ? AND role = 'user' ORDER BY id LIMIT 1")
+  const lastMessage = db.prepare("SELECT role, text FROM messages WHERE key = ? ORDER BY id DESC LIMIT 1")
+  const rows: SessionListRow[] = base.map((r) => {
+    const first = firstUser.get(r.key) as { text: string } | undefined
+    const last = lastMessage.get(r.key) as { role: 'user' | 'assistant'; text: string } | undefined
+    const activityMs = Number(r.activity) || 0
+    return {
+      key: r.key,
+      session_id: r.session_id,
+      title: r.title,
+      cwd: r.cwd,
+      time: activityMs > 0 ? activityMs : null,
+      message_count: Number(r.message_count),
+      opening: clipPreview(first?.text ?? ''),
+      latest: clipPreview(last?.text ?? ''),
+      latest_role: last?.role ?? null,
+    }
+  })
+  const nextOffset = off + rows.length < total ? off + rows.length : null
+  return { rows, total, offset: off, nextOffset }
+}
+
 interface SessionRow {
   key: string
   session_id: string | null
@@ -932,6 +1040,124 @@ async function syncBeforeTool(log?: (message: string) => void): Promise<string> 
   } catch (error) {
     log?.(`会话索引自动同步失败：${errorText(error)}`)
     return `自动同步失败（${errorText(error)}），本次结果基于已有索引。`
+  }
+}
+
+export function sessionListTool(log?: (message: string) => void): ToolDefinition {
+  return {
+    name: 'memory_session_list',
+    description: '按最后活动时间倒序列出历史会话（自动增量同步索引），不需要关键词。适合“上次聊到哪了、最近聊过什么”这类浏览：每个会话带标题、最后活动时间、工作目录、消息数、第一条主人消息和最后一条消息摘录。可按时间范围或工作目录过滤，支持 limit / offset 翻页；想读完整对话用 memory_session_read。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        limit: { type: 'integer', minimum: 1, maximum: 50, default: 10, description: '最多列出多少个会话，默认 10' },
+        offset: { type: 'integer', minimum: 0, default: 0, description: '跳过前面多少个会话（0 起），配合 next_offset 翻页' },
+        after: { type: 'string', description: '只看最后活动时间不早于这个时间的会话：YYYY-MM-DD（按北京时间当天 00:00 起）或带时区的 ISO 时间' },
+        before: { type: 'string', description: '只看最后活动时间不晚于这个时间的会话：YYYY-MM-DD（按北京时间当天结束）或带时区的 ISO 时间' },
+        dir: { type: 'string', description: '只看工作目录（cwd）包含这段文字的会话，如 大肥鱼工作日记，不区分英文大小写' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['note', 'total', 'offset', 'next_offset', 'sessions'],
+        properties: {
+          note: { type: 'string' },
+          total: { type: 'integer' },
+          offset: { type: 'integer' },
+          next_offset: { type: ['integer', 'null'] },
+          sessions: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['session_id', 'title', 'time', 'cwd', 'message_count', 'opening', 'latest', 'latest_role'],
+              properties: {
+                session_id: { type: 'string' },
+                title: { type: 'string' },
+                time: { type: 'string' },
+                cwd: { type: 'string' },
+                message_count: { type: 'integer' },
+                opening: { type: 'string' },
+                latest: { type: 'string' },
+                latest_role: { type: 'string', enum: ['user', 'assistant', ''] },
+              },
+            },
+          },
+        },
+      },
+      render: (_args: unknown, value: unknown) => {
+        const v = value as {
+          note: string
+          sessions: Array<{
+            session_id: string; title: string; time: string; cwd: string; message_count: number
+            opening: string; latest: string; latest_role: string
+          }>
+        }
+        const lines = [v.note]
+        v.sessions.forEach((s, i) => {
+          lines.push('')
+          lines.push(`[${i + 1}] ${s.time} · 会话：${s.session_id} · ${s.message_count} 条消息`)
+          lines.push(`标题：${s.title}`)
+          lines.push(`目录：${s.cwd || '未知'}`)
+          if (s.opening) lines.push(`开头：${s.opening}`)
+          if (s.latest) {
+            const who = s.latest_role === 'user' ? '主人' : s.latest_role === 'assistant' ? '助手' : '未知'
+            lines.push(`最后（${who}）：${s.latest}`)
+          }
+          lines.push(`读全文：memory_session_read(session_id="${s.session_id}")`)
+        })
+        return [{ type: 'text' as const, text: lines.join('\n') }]
+      },
+    },
+    async execute(args: unknown, _exec: ToolRunContext) {
+      const a = (args ?? {}) as {
+        limit?: unknown; offset?: unknown; after?: unknown; before?: unknown; dir?: unknown
+      }
+      const limit = typeof a.limit === 'number' ? a.limit : 10
+      const offset = typeof a.offset === 'number' ? a.offset : 0
+      const after = typeof a.after === 'string' || typeof a.after === 'number' ? a.after : undefined
+      const before = typeof a.before === 'string' || typeof a.before === 'number' ? a.before : undefined
+      const dir = typeof a.dir === 'string' ? a.dir : undefined
+      const syncNote = await syncBeforeTool(log)
+      const paths = sessionIndexPaths()
+      let page: SessionListPage
+      const db = openSessionIndexDb(paths.db)
+      try {
+        page = listSessionsPage(db, { limit, offset, after, before, dir })
+      } finally {
+        try { db.close() } catch { /* 忽略 */ }
+      }
+      const sessions = page.rows.map((r) => ({
+        session_id: shortId(r.session_id) || r.key,
+        title: r.title || '（无标题）',
+        time: fmtTime(r.time),
+        cwd: r.cwd || '',
+        message_count: r.message_count,
+        opening: r.opening,
+        latest: r.latest,
+        latest_role: r.latest_role ?? '',
+      }))
+      let note: string
+      if (sessions.length > 0) {
+        const more = page.nextOffset !== null
+          ? `还有更多，用 offset=${page.nextOffset} 继续翻。`
+          : '已到末尾。'
+        note = `${syncNote} 共 ${page.total} 个有内容的会话；本次显示第 ${page.offset + 1}–${page.offset + sessions.length} 个，${more} 把 session_id 传给 memory_session_read 可读全文。`
+      } else if (page.total > 0) {
+        note = `${syncNote} 共 ${page.total} 个会话，但 offset=${page.offset} 之后没有更多。`
+      } else {
+        note = `${syncNote} 没有符合条件的会话。`
+      }
+      return { note, total: page.total, offset: page.offset, next_offset: page.nextOffset, sessions }
+    },
+    presentCall(args: unknown): { card: 'generic'; title: string; kind: 'read' } {
+      const dir = (args as { dir?: unknown } | null | undefined)?.dir
+      const suffix = typeof dir === 'string' && dir.trim() ? `（目录：${dir.trim()}）` : ''
+      return { card: 'generic', title: `列出最近会话${suffix}`, kind: 'read' }
+    },
   }
 }
 
@@ -1248,4 +1474,5 @@ export function registerSessionTools(
 ): void {
   register(sessionSearchTool(log))
   register(sessionReadTool(log))
+  register(sessionListTool(log))
 }

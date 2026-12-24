@@ -5152,6 +5152,64 @@ function searchMessagesPage(db, {
 function searchMessages(db, options) {
   return searchMessagesPage(db, options).rows;
 }
+function clipPreview(text, max = 140) {
+  const flat = String(text ?? "").replace(/\s+/g, " ").trim();
+  const chars = [...flat];
+  return chars.length <= max ? flat : chars.slice(0, max).join("") + "\u2026";
+}
+function listSessionsPage(db, { limit = 10, offset = 0, after, before, dir } = {}) {
+  const n = Math.max(1, Math.min(50, Math.floor(Number(limit) || 10)));
+  const off = Math.max(0, Math.floor(Number(offset) || 0));
+  const afterMs = parseDateBound(after, "start");
+  const beforeMs = parseDateBound(before, "end");
+  if (afterMs !== void 0 && beforeMs !== void 0 && afterMs > beforeMs) {
+    throw new Error("after \u4E0D\u80FD\u665A\u4E8E before");
+  }
+  const conds = ["s.message_count > 0"];
+  const params = [];
+  const activity = "coalesce(s.last_time, s.created_at, 0)";
+  if (afterMs !== void 0) {
+    conds.push(`${activity} >= ?`);
+    params.push(afterMs);
+  }
+  if (beforeMs !== void 0) {
+    conds.push(`${activity} <= ?`);
+    params.push(beforeMs);
+  }
+  if (typeof dir === "string" && dir.trim()) {
+    conds.push("s.cwd LIKE ? ESCAPE '\\'");
+    params.push("%" + escapeLike(dir.trim()) + "%");
+  }
+  const where = " WHERE " + conds.join(" AND ");
+  const total = Number(db.prepare(`SELECT count(*) AS n FROM sessions s${where}`).get(...params).n);
+  if (total === 0 || off >= total) {
+    return { rows: [], total, offset: off, nextOffset: null };
+  }
+  const base = db.prepare(`SELECT s.key, s.session_id, s.title, s.cwd, ${activity} AS activity, s.message_count
+    FROM sessions s${where}
+    ORDER BY activity DESC, s.key
+    LIMIT ? OFFSET ?`).all(...params, n, off);
+  const firstUser = db.prepare("SELECT text FROM messages WHERE key = ? AND role = 'user' ORDER BY id LIMIT 1");
+  const lastMessage = db.prepare("SELECT role, text FROM messages WHERE key = ? ORDER BY id DESC LIMIT 1");
+  const rows = base.map((r) => {
+    const first = firstUser.get(r.key);
+    const last = lastMessage.get(r.key);
+    const activityMs = Number(r.activity) || 0;
+    return {
+      key: r.key,
+      session_id: r.session_id,
+      title: r.title,
+      cwd: r.cwd,
+      time: activityMs > 0 ? activityMs : null,
+      message_count: Number(r.message_count),
+      opening: clipPreview(first?.text ?? ""),
+      latest: clipPreview(last?.text ?? ""),
+      latest_role: last?.role ?? null
+    };
+  });
+  const nextOffset = off + rows.length < total ? off + rows.length : null;
+  return { rows, total, offset: off, nextOffset };
+}
 var SESSION_COLS = "key, session_id, title, cwd, created_at, last_time, message_count, file_path, size, mtime_ms";
 function resolveSession(db, ref) {
   if (!ref) throw new Error("\u9700\u8981\u4F1A\u8BDD id \u524D\u7F00");
@@ -5324,6 +5382,116 @@ async function syncBeforeTool(log) {
     log?.(`\u4F1A\u8BDD\u7D22\u5F15\u81EA\u52A8\u540C\u6B65\u5931\u8D25\uFF1A${errorText(error)}`);
     return `\u81EA\u52A8\u540C\u6B65\u5931\u8D25\uFF08${errorText(error)}\uFF09\uFF0C\u672C\u6B21\u7ED3\u679C\u57FA\u4E8E\u5DF2\u6709\u7D22\u5F15\u3002`;
   }
+}
+function sessionListTool(log) {
+  return {
+    name: "memory_session_list",
+    description: "\u6309\u6700\u540E\u6D3B\u52A8\u65F6\u95F4\u5012\u5E8F\u5217\u51FA\u5386\u53F2\u4F1A\u8BDD\uFF08\u81EA\u52A8\u589E\u91CF\u540C\u6B65\u7D22\u5F15\uFF09\uFF0C\u4E0D\u9700\u8981\u5173\u952E\u8BCD\u3002\u9002\u5408\u201C\u4E0A\u6B21\u804A\u5230\u54EA\u4E86\u3001\u6700\u8FD1\u804A\u8FC7\u4EC0\u4E48\u201D\u8FD9\u7C7B\u6D4F\u89C8\uFF1A\u6BCF\u4E2A\u4F1A\u8BDD\u5E26\u6807\u9898\u3001\u6700\u540E\u6D3B\u52A8\u65F6\u95F4\u3001\u5DE5\u4F5C\u76EE\u5F55\u3001\u6D88\u606F\u6570\u3001\u7B2C\u4E00\u6761\u4E3B\u4EBA\u6D88\u606F\u548C\u6700\u540E\u4E00\u6761\u6D88\u606F\u6458\u5F55\u3002\u53EF\u6309\u65F6\u95F4\u8303\u56F4\u6216\u5DE5\u4F5C\u76EE\u5F55\u8FC7\u6EE4\uFF0C\u652F\u6301 limit / offset \u7FFB\u9875\uFF1B\u60F3\u8BFB\u5B8C\u6574\u5BF9\u8BDD\u7528 memory_session_read\u3002",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        limit: { type: "integer", minimum: 1, maximum: 50, default: 10, description: "\u6700\u591A\u5217\u51FA\u591A\u5C11\u4E2A\u4F1A\u8BDD\uFF0C\u9ED8\u8BA4 10" },
+        offset: { type: "integer", minimum: 0, default: 0, description: "\u8DF3\u8FC7\u524D\u9762\u591A\u5C11\u4E2A\u4F1A\u8BDD\uFF080 \u8D77\uFF09\uFF0C\u914D\u5408 next_offset \u7FFB\u9875" },
+        after: { type: "string", description: "\u53EA\u770B\u6700\u540E\u6D3B\u52A8\u65F6\u95F4\u4E0D\u65E9\u4E8E\u8FD9\u4E2A\u65F6\u95F4\u7684\u4F1A\u8BDD\uFF1AYYYY-MM-DD\uFF08\u6309\u5317\u4EAC\u65F6\u95F4\u5F53\u5929 00:00 \u8D77\uFF09\u6216\u5E26\u65F6\u533A\u7684 ISO \u65F6\u95F4" },
+        before: { type: "string", description: "\u53EA\u770B\u6700\u540E\u6D3B\u52A8\u65F6\u95F4\u4E0D\u665A\u4E8E\u8FD9\u4E2A\u65F6\u95F4\u7684\u4F1A\u8BDD\uFF1AYYYY-MM-DD\uFF08\u6309\u5317\u4EAC\u65F6\u95F4\u5F53\u5929\u7ED3\u675F\uFF09\u6216\u5E26\u65F6\u533A\u7684 ISO \u65F6\u95F4" },
+        dir: { type: "string", description: "\u53EA\u770B\u5DE5\u4F5C\u76EE\u5F55\uFF08cwd\uFF09\u5305\u542B\u8FD9\u6BB5\u6587\u5B57\u7684\u4F1A\u8BDD\uFF0C\u5982 \u5927\u80A5\u9C7C\u5DE5\u4F5C\u65E5\u8BB0\uFF0C\u4E0D\u533A\u5206\u82F1\u6587\u5927\u5C0F\u5199" }
+      }
+    },
+    output: {
+      schema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["note", "total", "offset", "next_offset", "sessions"],
+        properties: {
+          note: { type: "string" },
+          total: { type: "integer" },
+          offset: { type: "integer" },
+          next_offset: { type: ["integer", "null"] },
+          sessions: {
+            type: "array",
+            items: {
+              type: "object",
+              additionalProperties: false,
+              required: ["session_id", "title", "time", "cwd", "message_count", "opening", "latest", "latest_role"],
+              properties: {
+                session_id: { type: "string" },
+                title: { type: "string" },
+                time: { type: "string" },
+                cwd: { type: "string" },
+                message_count: { type: "integer" },
+                opening: { type: "string" },
+                latest: { type: "string" },
+                latest_role: { type: "string", enum: ["user", "assistant", ""] }
+              }
+            }
+          }
+        }
+      },
+      render: (_args, value) => {
+        const v = value;
+        const lines = [v.note];
+        v.sessions.forEach((s, i) => {
+          lines.push("");
+          lines.push(`[${i + 1}] ${s.time} \xB7 \u4F1A\u8BDD\uFF1A${s.session_id} \xB7 ${s.message_count} \u6761\u6D88\u606F`);
+          lines.push(`\u6807\u9898\uFF1A${s.title}`);
+          lines.push(`\u76EE\u5F55\uFF1A${s.cwd || "\u672A\u77E5"}`);
+          if (s.opening) lines.push(`\u5F00\u5934\uFF1A${s.opening}`);
+          if (s.latest) {
+            const who = s.latest_role === "user" ? "\u4E3B\u4EBA" : s.latest_role === "assistant" ? "\u52A9\u624B" : "\u672A\u77E5";
+            lines.push(`\u6700\u540E\uFF08${who}\uFF09\uFF1A${s.latest}`);
+          }
+          lines.push(`\u8BFB\u5168\u6587\uFF1Amemory_session_read(session_id="${s.session_id}")`);
+        });
+        return [{ type: "text", text: lines.join("\n") }];
+      }
+    },
+    async execute(args, _exec) {
+      const a = args ?? {};
+      const limit = typeof a.limit === "number" ? a.limit : 10;
+      const offset = typeof a.offset === "number" ? a.offset : 0;
+      const after = typeof a.after === "string" || typeof a.after === "number" ? a.after : void 0;
+      const before = typeof a.before === "string" || typeof a.before === "number" ? a.before : void 0;
+      const dir = typeof a.dir === "string" ? a.dir : void 0;
+      const syncNote = await syncBeforeTool(log);
+      const paths = sessionIndexPaths();
+      let page;
+      const db = openSessionIndexDb(paths.db);
+      try {
+        page = listSessionsPage(db, { limit, offset, after, before, dir });
+      } finally {
+        try {
+          db.close();
+        } catch {
+        }
+      }
+      const sessions = page.rows.map((r) => ({
+        session_id: shortId(r.session_id) || r.key,
+        title: r.title || "\uFF08\u65E0\u6807\u9898\uFF09",
+        time: fmtTime(r.time),
+        cwd: r.cwd || "",
+        message_count: r.message_count,
+        opening: r.opening,
+        latest: r.latest,
+        latest_role: r.latest_role ?? ""
+      }));
+      let note;
+      if (sessions.length > 0) {
+        const more = page.nextOffset !== null ? `\u8FD8\u6709\u66F4\u591A\uFF0C\u7528 offset=${page.nextOffset} \u7EE7\u7EED\u7FFB\u3002` : "\u5DF2\u5230\u672B\u5C3E\u3002";
+        note = `${syncNote} \u5171 ${page.total} \u4E2A\u6709\u5185\u5BB9\u7684\u4F1A\u8BDD\uFF1B\u672C\u6B21\u663E\u793A\u7B2C ${page.offset + 1}\u2013${page.offset + sessions.length} \u4E2A\uFF0C${more} \u628A session_id \u4F20\u7ED9 memory_session_read \u53EF\u8BFB\u5168\u6587\u3002`;
+      } else if (page.total > 0) {
+        note = `${syncNote} \u5171 ${page.total} \u4E2A\u4F1A\u8BDD\uFF0C\u4F46 offset=${page.offset} \u4E4B\u540E\u6CA1\u6709\u66F4\u591A\u3002`;
+      } else {
+        note = `${syncNote} \u6CA1\u6709\u7B26\u5408\u6761\u4EF6\u7684\u4F1A\u8BDD\u3002`;
+      }
+      return { note, total: page.total, offset: page.offset, next_offset: page.nextOffset, sessions };
+    },
+    presentCall(args) {
+      const dir = args?.dir;
+      const suffix = typeof dir === "string" && dir.trim() ? `\uFF08\u76EE\u5F55\uFF1A${dir.trim()}\uFF09` : "";
+      return { card: "generic", title: `\u5217\u51FA\u6700\u8FD1\u4F1A\u8BDD${suffix}`, kind: "read" };
+    }
+  };
 }
 function sessionSearchTool(log) {
   return {
@@ -5611,6 +5779,7 @@ function sessionReadTool(log) {
 function registerSessionTools(register, log) {
   register(sessionSearchTool(log));
   register(sessionReadTool(log));
+  register(sessionListTool(log));
 }
 
 // src/auth-gate.ts
@@ -7704,6 +7873,7 @@ export {
   isTrustedWorkspace,
   isUntrustedMemoryWorkspace,
   keyedValue,
+  listSessionsPage,
   liveConfigReader,
   loadWindowIndex,
   markAccessed,
@@ -7751,6 +7921,7 @@ export {
   sendMemoryTurn,
   sessionEventsOf,
   sessionIndexPaths,
+  sessionListTool,
   sessionsFile,
   setActiveHomeDir,
   setCurrentProject,

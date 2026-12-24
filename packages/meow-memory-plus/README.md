@@ -17,8 +17,9 @@ everything listed under [What this fork adds](#what-this-fork-adds) is new.
   injected with a tight character budget.
 - **Tools** — `memory_remember`, `memory_search`, `memory_project`, `memory_read`, `memory_update`,
   `memory_find_similar`, `memory_dream`, plus `memory_session_search` / `memory_session_read` for searching the
-  raw text of past conversations (full-text index under `$DSH_HOME/data/session-index.sqlite`, synced
-  incrementally at startup, every 5 minutes, and before each search; source session files are only read).
+  raw text of past conversations and `memory_session_list` for browsing recent sessions without a keyword
+  (full-text index under `$DSH_HOME/data/session-index.sqlite`, synced incrementally at startup, every 5 minutes,
+  and before each tool call; source session files are only read).
 - **Cross-session history search** — the session index only stores real user/assistant text (no reasoning,
   tool output or plugin-injected context), is local-only, and can always be rebuilt from `$DSH_HOME/sessions`.
 - **Dream consolidation** — idle windows are consolidated into atomic memories, topics and project summaries, with
@@ -44,8 +45,13 @@ everything listed under [What this fork adds](#what-this-fork-adds) is new.
    `memory_session_search` and `memory_session_read`; synced at startup, every 5 minutes and before each
    tool call (5 s throttle). Source session files are never modified.
 
-## Cross-session search (0.1.3)
+## Cross-session search (0.1.4)
 
+- **`memory_session_list`** — lists sessions with content, newest last activity first, without needing a
+  keyword. Each entry returns `session_id`, `title`, `time`, `cwd`, `message_count`, the first user message
+  excerpt (`opening`) and the last message excerpt (`latest` / `latest_role`). Accepts `after` / `before`
+  (filters on last activity; `YYYY-MM-DD` means the whole Beijing day), `dir`, `limit` (default 10, max 50),
+  and `offset`; returns `total` and `next_offset`. Follow up with `memory_session_read` for full text.
 - **Indexing** — messages are split into trigram FTS for 3+ character terms and bigram FTS for
   two-character letters/digits; single characters and two-character terms with punctuation use LIKE.
   Multiple space-separated terms are intersected, with BM25 scores summed.
@@ -69,7 +75,7 @@ Or install the packed tarball from this repo:
 
 ```bash
 npm pack
-dsh plugin --profile <profile> add ./meow-memory-plus-0.1.3.tgz
+dsh plugin --profile <profile> add ./meow-memory-plus-0.1.4.tgz
 ```
 
 Then restart DSH. The plugin creates its database on first use; no migration from `meow-memory` is required —

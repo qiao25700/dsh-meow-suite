@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.4
+
+### Browse recent sessions without a keyword
+
+- Added `memory_session_list`: lists indexed sessions with real content, newest activity first,
+  without requiring a keyword. Each entry returns `session_id`, `title`, `time`, `cwd`,
+  `message_count`, the first user message excerpt (`opening`) and the last message excerpt
+  (`latest` / `latest_role`).
+- Supports `after` / `before` (filters on the session's last activity; date-only values use
+  Beijing whole days), `dir` (cwd substring, ASCII case-insensitive), `limit` (default 10, max 50),
+  `offset`, and `total` / `next_offset` pagination. Sessions without indexed messages are skipped.
+- The tool shares the existing incremental sync and 5 s throttle; its rendered output includes a
+  ready-to-call `memory_session_read(session_id="...")` hint. No schema migration is needed.
+- Tests: `tests/session-index.test.mjs` covers ordering, previews, filters, pagination, argument
+  validation and the new tool's output/rendering.
+
 ## 0.1.3
 
 ### Cross-session search improvements

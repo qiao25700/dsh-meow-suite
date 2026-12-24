@@ -175,9 +175,10 @@ try {
   const tools = [];
   let logged = 0;
   M.registerSessionTools((t) => tools.push(t), () => { logged++; });
-  assert.deepEqual(tools.map((t) => t.name), ['memory_session_search', 'memory_session_read']);
+  assert.deepEqual(tools.map((t) => t.name), ['memory_session_search', 'memory_session_read', 'memory_session_list']);
   assert.deepEqual(tools[0].parameters.required, ['query']);
   assert.deepEqual(tools[1].parameters.required, ['session_id']);
+  assert.equal(tools[2].parameters.required, undefined);
 
   const searchTool = tools[0];
   const searchOut = await searchTool.execute({ query: '记忆插件', limit: 5 }, {});
@@ -224,6 +225,24 @@ try {
   const ambiguous = await readTool.execute({ session_id: 'zzz' }, {});
   assert.equal(ambiguous.found, false);
   assert.equal(ambiguous.candidates.length, 0);
+  const listTool = tools[2];
+  const listOut = await listTool.execute({ limit: 5 }, {});
+  assert.equal(listOut.total, 1);
+  assert.equal(listOut.sessions.length, 1);
+  assert.equal(listOut.next_offset, null);
+  assert.equal(listOut.sessions[0].session_id, 'bbb222');
+  assert.equal(listOut.sessions[0].title, '测试会话');
+  assert.equal(listOut.sessions[0].message_count, 4);
+  assert.equal(listOut.sessions[0].opening, '记忆插件能不能自动运行');
+  assert.equal(listOut.sessions[0].latest, '第三轮聊到了跨会话索引');
+  assert.equal(listOut.sessions[0].latest_role, 'user');
+  assert.match(listOut.note, /索引/);
+  const listRendered = listTool.output.render({}, listOut);
+  assert.match(listRendered[0].text, /memory_session_read\(session_id="bbb222"\)/);
+  const listEmptyPage = await listTool.execute({ limit: 1, offset: 1 }, {});
+  assert.equal(listEmptyPage.total, 1);
+  assert.equal(listEmptyPage.sessions.length, 0);
+  assert.match(listEmptyPage.note, /offset=1 之后没有更多/);
   const throttled = await M.autoSyncSessionIndex({ minIntervalMs: 60_000 });
   assert.equal(throttled.ran, false, 'auto sync is throttled within the interval');
   assert.ok(logged >= 0);
@@ -335,6 +354,49 @@ try {
     const beta = M.searchMessagesPage(db4, { query: '苹果', limit: 10, dir: 'Beta' });
     assert.equal(beta.total, 2);
     assert.equal(M.searchMessagesPage(db4, { query: '苹果', dir: '不存在' }).total, 0);
+
+    // --- 0.1.4：会话列表（按最后活动时间倒序、摘要、过滤、翻页） ---
+    const listed = M.listSessionsPage(db4);
+    assert.equal(listed.total, 2);
+    assert.equal(listed.offset, 0);
+    assert.equal(listed.nextOffset, null);
+    assert.deepEqual(listed.rows.map((r) => r.session_id), ['session-ddd444', 'session-eee555']);
+    assert.equal(listed.rows[0].title, '第四组-ddd444');
+    assert.equal(listed.rows[0].cwd, 'D:\\项目\\Alpha');
+    assert.equal(listed.rows[0].message_count, 5);
+    assert.equal(listed.rows[0].time, t('2026-01-05T12:00:00+08:00'));
+    assert.equal(listed.rows[0].opening, '苹果 香蕉 第一条 蓝莓派');
+    assert.equal(listed.rows[0].latest, '苹果 柚子 第五条');
+    assert.equal(listed.rows[0].latest_role, 'user');
+    assert.equal(listed.rows[1].message_count, 2);
+    assert.equal(listed.rows[1].time, t('2026-01-02T20:00:00+08:00'));
+    assert.equal(listed.rows[1].opening, '苹果 便签');
+    assert.equal(listed.rows[1].latest, '苹果 备注');
+    assert.equal(listed.rows[1].latest_role, 'assistant');
+
+    const listPage1 = M.listSessionsPage(db4, { limit: 1 });
+    assert.equal(listPage1.rows.length, 1);
+    assert.equal(listPage1.nextOffset, 1);
+    const listPage2 = M.listSessionsPage(db4, { limit: 1, offset: 1 });
+    assert.equal(listPage2.rows.length, 1);
+    assert.equal(listPage2.rows[0].session_id, 'session-eee555');
+    assert.equal(listPage2.nextOffset, null);
+    const listFar = M.listSessionsPage(db4, { limit: 1, offset: 99 });
+    assert.equal(listFar.total, 2);
+    assert.equal(listFar.rows.length, 0);
+    assert.equal(listFar.nextOffset, null);
+
+    assert.equal(M.listSessionsPage(db4, { dir: 'alpha' }).total, 1);
+    assert.equal(M.listSessionsPage(db4, { dir: 'Alpha' }).rows[0].session_id, 'session-ddd444');
+    assert.equal(M.listSessionsPage(db4, { dir: 'Beta' }).rows[0].session_id, 'session-eee555');
+    assert.equal(M.listSessionsPage(db4, { dir: '不存在' }).total, 0);
+    assert.equal(M.listSessionsPage(db4, { after: '2026-01-03' }).total, 1);
+    assert.equal(M.listSessionsPage(db4, { after: '2026-01-03' }).rows[0].session_id, 'session-ddd444');
+    assert.equal(M.listSessionsPage(db4, { before: '2026-01-03' }).total, 1);
+    assert.equal(M.listSessionsPage(db4, { before: '2026-01-03' }).rows[0].session_id, 'session-eee555');
+    assert.equal(M.listSessionsPage(db4, { after: '2026-01-02', before: '2026-01-02' }).total, 1, 'date bounds use Beijing whole days on session activity');
+    assert.throws(() => M.listSessionsPage(db4, { after: '2026-01-05', before: '2026-01-01' }), /after 不能晚于 before/);
+    assert.throws(() => M.listSessionsPage(db4, { after: '明天' }), /日期格式不对/);
 
     const mixed = M.searchMessagesPage(db4, { query: '苹果 第五条', limit: 10 });
     assert.equal(mixed.total, 1);

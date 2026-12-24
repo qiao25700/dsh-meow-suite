@@ -2518,7 +2518,7 @@ export { tokenize, stemEn, search, findSimilar, topicDrift, recencyWeight, decay
 export { fillTemplate, keyedValue, resolveSlotText, setPromptLang, getPromptLang, DEFAULT_LANG, SLOTS } from './prompt-loader.js'
 export { DEFAULT_HOME_DIR, activeHomeDir, setActiveHomeDir, dshHomeDir, pluginRootDir, homeDirPresets, resolveHomeDir, switchHomeDir, type HomeDirSwitch } from './home-dir.js'
 export { setMemoryToolGate, registerMemoryTools } from './tools.js'
-export { MAX_TEXT, sessionIndexPaths, parseSession, syncSessionIndex, autoSyncSessionIndex, startSessionIndexAutoSync, searchMessages, resolveSession, readMessages, getSessionIndexStats, registerSessionTools } from './session-index.js'
+export { MAX_TEXT, sessionIndexPaths, parseSession, syncSessionIndex, autoSyncSessionIndex, startSessionIndexAutoSync, searchMessages, listSessionsPage, sessionListTool, resolveSession, readMessages, getSessionIndexStats, registerSessionTools } from './session-index.js'
 export { authGate, authGateLazy, connectionAuthOf } from './auth-gate.js'
 // 信任门（#64）：normalizeWorkspacePath 原定义在本文件（#28 口径），移入 trust.ts
 // 后在此 re-export 保持既有导出面不变；其余为信任注册表 API（测试直调）。
