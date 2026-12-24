@@ -56,6 +56,7 @@ import { migrateLegacy } from './migrate.js'
 import { buildReflectMessage, consecutiveToolSteps, PLUGIN_SOURCE, REFLECT_MARKER, scanTurn } from './reflect.js'
 import { isMeowSource } from './source.js'
 import { registerMemoryTools, setMemoryToolGate } from './tools.js'
+import { registerSessionTools, startSessionIndexAutoSync } from './session-index.js'
 import { authGateLazy } from './auth-gate.js'
 import { resolveSlotText, setPromptLang } from './prompt-loader.js'
 import {
@@ -1338,6 +1339,18 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
     const dispose = registerTool(t)
     if (typeof dispose === 'function') toolDisposers.push(dispose)
   }, resolved.projectDir, { privacy: resolved.privacy.enabled })
+  // 跨会话原文索引（2026-12-24 主人拍板并进本插件，不改装第二份插件）：启动后自动增量同步，
+  // 之后每 5 分钟巡检；两个工具执行前也会顺手同步（5 秒节流）。工具注册沿用撞名降级机制，
+  // 定时器挂 ctx.effect + dispose 双清理（与 dbSweepTimer 同款契约）。
+  registerSessionTools((t) => {
+    const dispose = registerTool(t)
+    if (typeof dispose === 'function') toolDisposers.push(dispose)
+  }, (message) => ctx.logger.warn(`[meow-memory] ${message}`))
+  const stopSessionIndexSync = startSessionIndexAutoSync({
+    log: (message) => ctx.logger.info(message),
+    intervalMs: 5 * 60_000,
+  })
+  ctx.effect(() => stopSessionIndexSync)
   // 会话列表"已 dream"小月牙信号（用户拍板 2026-08-19）：dream 开始推 dreaming、
   // 完成推 dreamed、有新活动推 active。
   // #139：广播时顺手失效该会话所在工作区的状态快照（否则下一轮 GUI 轮询可能拿
@@ -1361,7 +1374,7 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
   if (toolRegFailures.length > 0) {
     ctx.logger.error(`[meow-memory] ${toolRegFailures.length} 个工具注册失败（多为别的插件占用同名全局工具，或本插件被装了多份）：${toolRegFailures.join('；')}。记忆注入/检索/反思/dream 不受影响；请停用重复插件或调整配置后重启。`)
   } else {
-    ctx.logger.info('meow-memory: memory_remember/search/read/update + memory_dream registered')
+    ctx.logger.info('meow-memory: memory_remember/search/read/update + memory_session_search/read + memory_dream registered')
   }
 
   // 记忆系统手册挂进 system prompt（静态文本 → KV 缓存友好；order 130 = 工具指南区间末尾，
@@ -2346,6 +2359,7 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
   ctx.effect(() => drainLifecycleDisposers)
   ctx.on('dispose', () => {
     drainLifecycleDisposers()
+    stopSessionIndexSync()
     clearTimeout(routeTimer)
     clearTimeout(commandTimer)
     stopDream()
@@ -2504,6 +2518,7 @@ export { tokenize, stemEn, search, findSimilar, topicDrift, recencyWeight, decay
 export { fillTemplate, keyedValue, resolveSlotText, setPromptLang, getPromptLang, DEFAULT_LANG, SLOTS } from './prompt-loader.js'
 export { DEFAULT_HOME_DIR, activeHomeDir, setActiveHomeDir, dshHomeDir, pluginRootDir, homeDirPresets, resolveHomeDir, switchHomeDir, type HomeDirSwitch } from './home-dir.js'
 export { setMemoryToolGate, registerMemoryTools } from './tools.js'
+export { MAX_TEXT, sessionIndexPaths, parseSession, syncSessionIndex, autoSyncSessionIndex, startSessionIndexAutoSync, searchMessages, resolveSession, readMessages, getSessionIndexStats, registerSessionTools } from './session-index.js'
 export { authGate, authGateLazy, connectionAuthOf } from './auth-gate.js'
 // 信任门（#64）：normalizeWorkspacePath 原定义在本文件（#28 口径），移入 trust.ts
 // 后在此 re-export 保持既有导出面不变；其余为信任注册表 API（测试直调）。

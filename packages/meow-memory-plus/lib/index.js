@@ -1,9 +1,9 @@
 // src/index.ts
 import { boundContextSummary, createUserMessage as createUserMessage3 } from "@deepseek-ai/dsh-llm";
 import z from "@deepseek-ai/schemastery";
-import { appendFileSync as appendFileSync3, existsSync as existsSync9, mkdirSync as mkdirSync6, readFileSync as readFileSync8, renameSync as renameSync6, statSync as statSync3, unlinkSync, writeFileSync as writeFileSync5 } from "node:fs";
-import { homedir as homedir4 } from "node:os";
-import { dirname as dirname6, join as join10 } from "node:path";
+import { appendFileSync as appendFileSync3, existsSync as existsSync10, mkdirSync as mkdirSync7, readFileSync as readFileSync9, renameSync as renameSync6, statSync as statSync4, unlinkSync, writeFileSync as writeFileSync5 } from "node:fs";
+import { homedir as homedir5 } from "node:os";
+import { dirname as dirname7, join as join11 } from "node:path";
 
 // src/db.ts
 import { randomUUID } from "node:crypto";
@@ -207,10 +207,10 @@ function parseKeyValueText(text) {
   for (const raw of text.split("\n")) {
     const line = raw.replace(/\s+$/, "");
     if (line.startsWith("- ")) {
-      const sep = line.indexOf(": ");
-      if (sep > 2) {
-        cur = line.slice(2, sep);
-        map.set(cur, line.slice(sep + 2));
+      const sep2 = line.indexOf(": ");
+      if (sep2 > 2) {
+        cur = line.slice(2, sep2);
+        map.set(cur, line.slice(sep2 + 2));
         continue;
       }
     }
@@ -4650,6 +4650,687 @@ function migrateLegacy(db, workspace, dir = ".dsh-meow") {
   return imported;
 }
 
+// src/session-index.ts
+import { existsSync as existsSync8, mkdirSync as mkdirSync6, readdirSync as readdirSync5, readFileSync as readFileSync8, statSync as statSync3 } from "node:fs";
+import { homedir as homedir4 } from "node:os";
+import { dirname as dirname6, join as join10, relative as relative2, sep } from "node:path";
+import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
+import { zstdDecompressSync as zstdDecompressSync2 } from "node:zlib";
+var MAX_TEXT = 2e4;
+var ZSTD_MAGIC2 = Buffer.from([40, 181, 47, 253]);
+var SESSION_FILE_RE = /^session(?:\.v\d+)?\.jsonl(?:\.zstd)?$/;
+var NOISE_RE = /^\s*\[meow-(?:dream|reflect|memory)/;
+var DEFAULT_AUTO_SYNC_INTERVAL_MS = 5 * 6e4;
+var TOOL_AUTO_SYNC_MIN_INTERVAL_MS = 5e3;
+function sessionIndexPaths(overrides = {}) {
+  const dshHome = process.env.DSH_HOME || join10(homedir4(), ".dsh");
+  return {
+    root: overrides.root || process.env.DSH_SESSION_INDEX_ROOT || join10(dshHome, "sessions"),
+    db: overrides.db || process.env.DSH_SESSION_INDEX_DB || join10(dshHome, "data", "session-index.sqlite")
+  };
+}
+function decodeSessionFile(file) {
+  const buf = readFileSync8(file);
+  if (!file.endsWith(".zstd")) return buf.toString("utf8");
+  try {
+    return zstdDecompressSync2(buf).toString("utf8");
+  } catch (firstErr) {
+    const parts = [];
+    let cursor = 0;
+    while (cursor < buf.length) {
+      const start = buf.indexOf(ZSTD_MAGIC2, cursor);
+      if (start === -1) break;
+      const next = buf.indexOf(ZSTD_MAGIC2, start + ZSTD_MAGIC2.length);
+      const end = next === -1 ? buf.length : next;
+      try {
+        parts.push(zstdDecompressSync2(buf.subarray(start, end)).toString("utf8"));
+      } catch {
+      }
+      cursor = end;
+    }
+    if (parts.length === 0) throw firstErr;
+    return parts.join("");
+  }
+}
+function textBlocks(blocks) {
+  if (!Array.isArray(blocks)) return "";
+  const body = blocks.filter((b) => b !== null && typeof b === "object" && b.type === "text" && typeof b.text === "string").map((b) => b.text).join("\n").trim();
+  if (!body || NOISE_RE.test(body)) return "";
+  return body;
+}
+function clip(text) {
+  if (text.length <= MAX_TEXT) return text;
+  return text.slice(0, MAX_TEXT) + `
+\u2026[\u7D22\u5F15\u622A\u65AD\uFF1A\u539F\u6D88\u606F ${text.length} \u5B57\uFF0C\u5B8C\u6574\u539F\u6587\u89C1\u4F1A\u8BDD\u6587\u4EF6]`;
+}
+function parseSession(text) {
+  const meta = { id: null, title: null, cwd: null, createdAt: null };
+  const messages = [];
+  for (const rawLine of text.split("\n")) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    let ev;
+    try {
+      ev = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!ev || typeof ev !== "object") continue;
+    if (ev.type === "session") {
+      if (typeof ev.id === "string") meta.id = ev.id;
+      if (typeof ev.cwd === "string") meta.cwd = ev.cwd;
+      if (Number.isFinite(ev.createdAt)) meta.createdAt = ev.createdAt;
+    } else if (ev.type === "session/title") {
+      const data = ev.data;
+      const t = data && data.title;
+      if (typeof t === "string" && t.trim()) meta.title = t.trim();
+    } else if (ev.type === "user/message") {
+      const data = ev.data;
+      const srcKind = data && data.source && data.source.kind;
+      if (srcKind && srcKind !== "user") continue;
+      const body = textBlocks(data && data.content);
+      if (body) {
+        messages.push({
+          seq: typeof ev.seq === "number" ? ev.seq : null,
+          role: "user",
+          time: typeof ev.time === "number" ? ev.time : null,
+          text: clip(body)
+        });
+      }
+    } else if (ev.type === "assistant/message") {
+      const data = ev.data;
+      const msg = data && data.message;
+      const srcKind = msg && msg.source && msg.source.kind;
+      if (srcKind === "fish-memory") continue;
+      const body = textBlocks(msg && msg.content);
+      if (body) {
+        messages.push({
+          seq: typeof ev.seq === "number" ? ev.seq : null,
+          role: "assistant",
+          time: typeof ev.time === "number" ? ev.time : null,
+          text: clip(body)
+        });
+      }
+    }
+  }
+  return { meta, messages };
+}
+var SCHEMA = `
+CREATE TABLE IF NOT EXISTS sessions (
+  key TEXT PRIMARY KEY,
+  session_id TEXT,
+  title TEXT,
+  cwd TEXT,
+  created_at INTEGER,
+  last_time INTEGER,
+  file_path TEXT,
+  size INTEGER,
+  mtime_ms INTEGER,
+  message_count INTEGER,
+  indexed_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS messages (
+  id INTEGER PRIMARY KEY,
+  key TEXT NOT NULL,
+  seq INTEGER,
+  role TEXT NOT NULL,
+  time INTEGER,
+  text TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_messages_key ON messages(key);
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+  text,
+  content='messages',
+  content_rowid='id',
+  tokenize='trigram'
+);
+CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+  INSERT INTO messages_fts(rowid, text) VALUES (new.id, new.text);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+  INSERT INTO messages_fts(messages_fts, rowid, text) VALUES('delete', old.id, old.text);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
+  INSERT INTO messages_fts(messages_fts, rowid, text) VALUES('delete', old.id, old.text);
+  INSERT INTO messages_fts(rowid, text) VALUES (new.id, new.text);
+END;
+`;
+function openSessionIndexDb(dbFile) {
+  if (dbFile !== ":memory:") mkdirSync6(dirname6(dbFile), { recursive: true });
+  const db = new DatabaseSync2(dbFile);
+  try {
+    db.exec("PRAGMA busy_timeout = 5000;");
+    if (dbFile !== ":memory:") db.exec("PRAGMA journal_mode = WAL;");
+    db.exec(SCHEMA);
+  } catch (error) {
+    try {
+      db.close();
+    } catch {
+    }
+    throw error;
+  }
+  return db;
+}
+function walkSessions(dir) {
+  const out = [];
+  const stack = [dir];
+  let first = true;
+  while (stack.length) {
+    const cur = stack.pop();
+    let entries;
+    try {
+      entries = readdirSync5(cur, { withFileTypes: true });
+    } catch {
+      if (first) return null;
+      continue;
+    }
+    first = false;
+    for (const ent of entries) {
+      const full = join10(cur, ent.name);
+      if (ent.isDirectory()) stack.push(full);
+      else if (ent.isFile() && SESSION_FILE_RE.test(ent.name)) out.push(full);
+    }
+  }
+  out.sort();
+  return out;
+}
+function indexSessionFile(db, { file, key, force = false }) {
+  const st = statSync3(file);
+  const mtime = Math.round(st.mtimeMs);
+  const existing = db.prepare("SELECT size, mtime_ms FROM sessions WHERE key = ?").get(key);
+  if (!force && existing && Number(existing.size) === st.size && Number(existing.mtime_ms) === mtime) {
+    return { status: "skipped", messages: 0 };
+  }
+  const { meta, messages } = parseSession(decodeSessionFile(file));
+  const now = Date.now();
+  const lastTime = messages.reduce((max, m) => m.time !== null && Number.isFinite(m.time) && m.time > max ? m.time : max, 0) || null;
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.prepare("DELETE FROM messages WHERE key = ?").run(key);
+    db.prepare(`INSERT INTO sessions
+      (key, session_id, title, cwd, created_at, last_time, file_path, size, mtime_ms, message_count, indexed_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET
+        session_id=excluded.session_id, title=excluded.title, cwd=excluded.cwd,
+        created_at=excluded.created_at, last_time=excluded.last_time, file_path=excluded.file_path,
+        size=excluded.size, mtime_ms=excluded.mtime_ms, message_count=excluded.message_count,
+        indexed_at=excluded.indexed_at`).run(key, meta.id, meta.title, meta.cwd, meta.createdAt, lastTime, file, st.size, mtime, messages.length, now);
+    const ins = db.prepare("INSERT INTO messages (key, seq, role, time, text) VALUES (?, ?, ?, ?, ?)");
+    for (const m of messages) ins.run(key, m.seq, m.role, m.time, m.text);
+    db.exec("COMMIT");
+  } catch (error) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+    }
+    throw error;
+  }
+  return { status: existing ? "updated" : "indexed", messages: messages.length };
+}
+function indexTotals(db) {
+  const totals = db.prepare("SELECT count(*) AS n, coalesce(sum(message_count),0) AS m FROM sessions").get();
+  return { totalSessions: Number(totals.n), totalMessages: Number(totals.m) };
+}
+async function syncSessionIndex(db, { root, force = false, log = () => {
+}, yieldEvery = 25 }) {
+  if (!root) throw new Error("syncSessionIndex \u9700\u8981 root \u8DEF\u5F84");
+  const files = existsSync8(root) ? walkSessions(root) : null;
+  if (files === null) {
+    const totals = indexTotals(db);
+    log(`\u4F1A\u8BDD\u6839\u76EE\u5F55\u4E0D\u5B58\u5728\u6216\u8BFB\u4E0D\u4E86\uFF0C\u4FDD\u7559\u73B0\u6709\u7D22\u5F15\uFF1A${root}`);
+    return { files: 0, indexed: 0, updated: 0, skipped: 0, failed: 0, removed: 0, messages: 0, ...totals, rootMissing: true };
+  }
+  const result = {
+    files: files.length,
+    indexed: 0,
+    updated: 0,
+    skipped: 0,
+    failed: 0,
+    removed: 0,
+    messages: 0,
+    totalSessions: 0,
+    totalMessages: 0
+  };
+  const seen = /* @__PURE__ */ new Set();
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i];
+    const key = relative2(root, file).split(sep).join("/");
+    seen.add(key);
+    try {
+      const r = indexSessionFile(db, { file, key, force });
+      result[r.status]++;
+      result.messages += r.messages;
+    } catch (error) {
+      result.failed++;
+      log(`[\u8DF3\u8FC7] ${key}\uFF1A${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (yieldEvery > 0 && (i + 1) % yieldEvery === 0 && i + 1 < files.length) {
+      await new Promise((resolve3) => setImmediate(resolve3));
+    }
+  }
+  const existingKeys = db.prepare("SELECT key FROM sessions").all().map((r) => r.key);
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const delMsgs = db.prepare("DELETE FROM messages WHERE key = ?");
+    const delSession = db.prepare("DELETE FROM sessions WHERE key = ?");
+    for (const key of existingKeys) {
+      if (seen.has(key)) continue;
+      delMsgs.run(key);
+      delSession.run(key);
+      result.removed++;
+    }
+    db.exec("COMMIT");
+  } catch (error) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+    }
+    throw error;
+  }
+  Object.assign(result, indexTotals(db));
+  return result;
+}
+function makeSnippet(text, terms, radius = 70) {
+  const flat = String(text).replace(/\s+/g, " ").trim();
+  const lower = flat.toLowerCase();
+  let best = -1;
+  let bestLen = 0;
+  for (const t of terms) {
+    if (!t) continue;
+    const i = lower.indexOf(t.toLowerCase());
+    if (i >= 0 && (best === -1 || i < best)) {
+      best = i;
+      bestLen = t.length;
+    }
+  }
+  if (best === -1) return flat.slice(0, radius * 2) + (flat.length > radius * 2 ? "\u2026" : "");
+  const start = Math.max(0, best - radius);
+  const end = Math.min(flat.length, best + bestLen + radius);
+  return (start > 0 ? "\u2026" : "") + flat.slice(start, best) + "\u3010" + flat.slice(best, best + bestLen) + "\u3011" + flat.slice(best + bestLen, end) + (end < flat.length ? "\u2026" : "");
+}
+function charLen(s) {
+  return [...s].length;
+}
+function searchMessages(db, { query, role = "all", limit = 8 }) {
+  if (!["all", "user", "assistant"].includes(role)) throw new Error("role \u53EA\u80FD\u662F all / user / assistant");
+  const n = Math.max(1, Math.min(50, Number(limit) || 8));
+  const terms = String(query || "").trim().split(/\s+/).filter(Boolean);
+  if (terms.length === 0) throw new Error("\u67E5\u8BE2\u8BCD\u4E0D\u80FD\u4E3A\u7A7A");
+  const useFts = terms.every((t) => charLen(t) >= 3);
+  let rows;
+  if (useFts) {
+    const match = terms.map((t) => '"' + t.replace(/"/g, '""') + '"').join(" ");
+    const sql = `SELECT m.id, m.key, m.role, m.time, m.text, s.title, s.session_id
+      FROM messages_fts
+      JOIN messages m ON m.id = messages_fts.rowid
+      JOIN sessions s ON s.key = m.key
+      WHERE messages_fts MATCH ? ${role !== "all" ? "AND m.role = ?" : ""}
+      ORDER BY bm25(messages_fts) LIMIT ?`;
+    rows = role === "all" ? db.prepare(sql).all(match, n) : db.prepare(sql).all(match, role, n);
+  } else {
+    const where = terms.map(() => "m.text LIKE ? ESCAPE '\\'").join(" AND ");
+    const sql = `SELECT m.id, m.key, m.role, m.time, m.text, s.title, s.session_id
+      FROM messages m JOIN sessions s ON s.key = m.key
+      WHERE ${where} ${role !== "all" ? "AND m.role = ?" : ""}
+      ORDER BY coalesce(m.time, 0) DESC, m.id DESC LIMIT ?`;
+    const args = terms.map((t) => "%" + t.replace(/[\\%_]/g, "\\$&") + "%");
+    rows = role === "all" ? db.prepare(sql).all(...args, n) : db.prepare(sql).all(...args, role, n);
+  }
+  return rows.map((r) => ({ ...r, snippet: makeSnippet(r.text, terms) }));
+}
+var SESSION_COLS = "key, session_id, title, cwd, created_at, last_time, message_count, file_path, size, mtime_ms";
+function resolveSession(db, ref) {
+  if (!ref) throw new Error("\u9700\u8981\u4F1A\u8BDD id \u524D\u7F00");
+  const rows = db.prepare(`SELECT ${SESSION_COLS} FROM sessions
+    WHERE replace(session_id, 'session-', '') LIKE ? OR session_id LIKE ? OR key LIKE ?
+    ORDER BY coalesce(last_time, created_at, 0) DESC LIMIT 20`).all(ref + "%", ref + "%", ref + "%");
+  if (rows.length === 0) return { found: null, candidates: [] };
+  const exact = rows.find((r) => r.session_id === ref || r.key === ref);
+  if (exact || rows.length === 1) return { found: exact || rows[0], candidates: rows };
+  return { found: null, candidates: rows };
+}
+function readMessages(db, key, { limit = 20, offset = 0, role = "all" } = {}) {
+  if (!["all", "user", "assistant"].includes(role)) throw new Error("role \u53EA\u80FD\u662F all / user / assistant");
+  const n = Math.max(1, Math.min(200, Number(limit) || 20));
+  const off = Math.max(0, Number(offset) || 0);
+  const where = role === "all" ? "key = ?" : "key = ? AND role = ?";
+  const args = role === "all" ? [key] : [key, role];
+  const total = db.prepare(`SELECT count(*) AS n FROM messages WHERE ${where}`).get(...args).n;
+  const rows = db.prepare(`SELECT id, seq, role, time, text FROM messages WHERE ${where} ORDER BY id LIMIT ? OFFSET ?`).all(...args, n, off);
+  return { total: Number(total), rows };
+}
+function getSessionIndexStats(db) {
+  const s = db.prepare(`SELECT count(*) AS sessions, coalesce(sum(message_count),0) AS message_count,
+    coalesce(sum(size),0) AS source_bytes FROM sessions`).get();
+  const roles = db.prepare("SELECT role, count(*) AS n FROM messages GROUP BY role").all();
+  const pageCount = db.prepare("PRAGMA page_count").get().page_count;
+  const pageSize = db.prepare("PRAGMA page_size").get().page_size;
+  return {
+    sessions: Number(s.sessions),
+    messages: Number(s.message_count),
+    sourceBytes: Number(s.source_bytes),
+    byRole: Object.fromEntries(roles.map((r) => [r.role, Number(r.n)])),
+    dbBytes: Number(pageCount) * Number(pageSize)
+  };
+}
+var autoSyncInflight = null;
+var lastAutoAttemptAt = 0;
+async function autoSyncSessionIndex(opts = {}) {
+  const now = Date.now();
+  const minIntervalMs = Math.max(0, opts.minIntervalMs ?? 0);
+  if (!opts.force && minIntervalMs > 0 && now - lastAutoAttemptAt < minIntervalMs) {
+    return { ran: false, reason: "throttled" };
+  }
+  if (autoSyncInflight !== null) return { ran: true, result: await autoSyncInflight };
+  lastAutoAttemptAt = now;
+  const run = (async () => {
+    const paths = sessionIndexPaths({ root: opts.root, db: opts.db });
+    const db = openSessionIndexDb(paths.db);
+    try {
+      return await syncSessionIndex(db, {
+        root: paths.root,
+        force: opts.force === true,
+        log: opts.log,
+        yieldEvery: opts.yieldEvery
+      });
+    } finally {
+      try {
+        db.close();
+      } catch {
+      }
+    }
+  })();
+  autoSyncInflight = run;
+  try {
+    return { ran: true, result: await run };
+  } finally {
+    if (autoSyncInflight === run) autoSyncInflight = null;
+  }
+}
+function startSessionIndexAutoSync(opts = {}) {
+  const intervalMs = Math.max(3e4, opts.intervalMs ?? DEFAULT_AUTO_SYNC_INTERVAL_MS);
+  let stopped = false;
+  const runOnce = () => {
+    if (stopped) return;
+    void autoSyncSessionIndex({ ...opts, minIntervalMs: 0 }).then((outcome) => {
+      if (stopped || !outcome.ran) return;
+      const r = outcome.result;
+      if (r.rootMissing) {
+        opts.log?.(`[meow-memory] \u4F1A\u8BDD\u7D22\u5F15\u81EA\u52A8\u540C\u6B65\uFF1A\u627E\u4E0D\u5230\u4F1A\u8BDD\u76EE\u5F55\uFF0C\u65E7\u7D22\u5F15\u539F\u6837\u4FDD\u7559`);
+      } else if (r.failed > 0) {
+        opts.log?.(`[meow-memory] \u4F1A\u8BDD\u7D22\u5F15\u81EA\u52A8\u540C\u6B65\uFF1A${r.failed} \u4E2A\u4F1A\u8BDD\u6587\u4EF6\u89E3\u6790\u5931\u8D25\uFF0C\u5176\u4F59\u7167\u5E38`);
+      }
+      if (r.indexed + r.updated > 0) {
+        opts.log?.(`[meow-memory] \u4F1A\u8BDD\u7D22\u5F15\u81EA\u52A8\u540C\u6B65\uFF1A\u65B0\u589E ${r.indexed}\u3001\u66F4\u65B0 ${r.updated}\uFF1B\u5E93\u5185 ${r.totalSessions} \u4E2A\u4F1A\u8BDD / ${r.totalMessages} \u6761\u6D88\u606F`);
+      }
+    }).catch((error) => {
+      if (!stopped) {
+        opts.log?.(`[meow-memory] \u4F1A\u8BDD\u7D22\u5F15\u81EA\u52A8\u540C\u6B65\u5931\u8D25\uFF08\u4E0D\u5F71\u54CD\u8BB0\u5FC6\u5DE5\u5177\uFF09\uFF1A${error instanceof Error ? error.message : String(error)}`);
+      }
+    });
+  };
+  const kickoff = setTimeout(runOnce, 0);
+  const timer = setInterval(runOnce, intervalMs);
+  if (typeof kickoff.unref === "function") {
+    kickoff.unref();
+  }
+  if (typeof timer.unref === "function") {
+    timer.unref();
+  }
+  return () => {
+    stopped = true;
+    clearTimeout(kickoff);
+    clearInterval(timer);
+  };
+}
+function fmtTime(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n <= 0) return "\u65F6\u95F4\u672A\u77E5";
+  return new Date(n + 8 * 3600 * 1e3).toISOString().slice(0, 19).replace("T", " ");
+}
+function shortId(sessionId) {
+  return String(sessionId || "").replace(/^session-/, "");
+}
+function errorText(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+async function syncBeforeTool(log) {
+  try {
+    const outcome = await autoSyncSessionIndex({ minIntervalMs: TOOL_AUTO_SYNC_MIN_INTERVAL_MS, log });
+    if (!outcome.ran) return "\u7D22\u5F15\u521A\u540C\u6B65\u8FC7\u3002";
+    const r = outcome.result;
+    if (r.rootMissing) return "\u627E\u4E0D\u5230\u4F1A\u8BDD\u76EE\u5F55\uFF0C\u672C\u6B21\u7ED3\u679C\u57FA\u4E8E\u5DF2\u6709\u7D22\u5F15\u3002";
+    return r.failed > 0 ? `\u7D22\u5F15\u5DF2\u81EA\u52A8\u540C\u6B65\uFF0C\u5176\u4E2D ${r.failed} \u4E2A\u4F1A\u8BDD\u6587\u4EF6\u89E3\u6790\u5931\u8D25\uFF0C\u7ED3\u679C\u57FA\u4E8E\u5176\u4F59\u4F1A\u8BDD\u3002` : "\u7D22\u5F15\u5DF2\u81EA\u52A8\u540C\u6B65\u5230\u6700\u65B0\u3002";
+  } catch (error) {
+    log?.(`\u4F1A\u8BDD\u7D22\u5F15\u81EA\u52A8\u540C\u6B65\u5931\u8D25\uFF1A${errorText(error)}`);
+    return `\u81EA\u52A8\u540C\u6B65\u5931\u8D25\uFF08${errorText(error)}\uFF09\uFF0C\u672C\u6B21\u7ED3\u679C\u57FA\u4E8E\u5DF2\u6709\u7D22\u5F15\u3002`;
+  }
+}
+function sessionSearchTool(log) {
+  return {
+    name: "memory_session_search",
+    description: "\u7528\u5173\u952E\u8BCD\u5728\u4E3B\u4EBA\u5168\u90E8\u5386\u53F2\u4F1A\u8BDD\u6B63\u6587\u91CC\u505A\u5168\u6587\u68C0\u7D22\uFF08\u81EA\u52A8\u589E\u91CF\u540C\u6B65\u7D22\u5F15\uFF09\u3002\u53EA\u6536\u4E3B\u4EBA\u548C\u52A9\u624B\u8BF4\u7684\u8BDD\uFF0C\u4E0D\u542B\u63A8\u7406\u8FC7\u7A0B\u3001\u5DE5\u5177\u8F93\u51FA\u548C\u63D2\u4EF6\u6CE8\u5165\u7684\u7CFB\u7EDF\u63D0\u793A\u3002\u9002\u5408\u627E\u56DE\u201C\u4E4B\u524D\u804A\u8FC7\u4EC0\u4E48\u3001\u4E3B\u4EBA\u8BF4\u8FC7\u4EC0\u4E48\u3001\u4E0A\u6B21\u505A\u5230\u54EA\u4E00\u6B65\u201D\uFF1B\u8981\u770B\u5B8C\u6574\u4E0A\u4E0B\u6587\u7528 memory_session_read\u3002\u591A\u4E2A\u5173\u952E\u8BCD\u7528\u7A7A\u683C\u9694\u5F00\uFF0C\u8981\u6C42\u5168\u90E8\u547D\u4E2D\u3002",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      required: ["query"],
+      properties: {
+        query: { type: "string", description: "\u5173\u952E\u8BCD\uFF0C\u7A7A\u683C\u5206\u8BCD\u3001\u5168\u90E8\u547D\u4E2D\uFF1B\u5355\u4E2A\u8BCD\u81F3\u5C11 1 \u4E2A\u5B57\uFF081\u20132 \u5B57\u7684\u77ED\u8BCD\u7528\u9010\u6761\u5339\u914D\u515C\u5E95\uFF09" },
+        role: { type: "string", enum: ["all", "user", "assistant"], default: "all", description: "all=\u4E3B\u4EBA\u548C\u52A9\u624B\u90FD\u641C\uFF1Buser=\u53EA\u641C\u4E3B\u4EBA\u7684\u539F\u8BDD\uFF1Bassistant=\u53EA\u641C\u52A9\u624B\u56DE\u590D" },
+        limit: { type: "integer", minimum: 1, maximum: 20, default: 8, description: "\u6700\u591A\u8FD4\u56DE\u591A\u5C11\u6761\u547D\u4E2D\uFF0C\u9ED8\u8BA4 8" }
+      }
+    },
+    output: {
+      schema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["note", "hits"],
+        properties: {
+          note: { type: "string" },
+          hits: {
+            type: "array",
+            items: {
+              type: "object",
+              additionalProperties: false,
+              required: ["session_id", "title", "time", "role", "snippet"],
+              properties: {
+                session_id: { type: "string" },
+                title: { type: "string" },
+                time: { type: "string" },
+                role: { type: "string", enum: ["user", "assistant"] },
+                snippet: { type: "string" }
+              }
+            }
+          }
+        }
+      },
+      render: (_args, value) => {
+        const v = value;
+        const lines = [v.note];
+        v.hits.forEach((h, i) => {
+          lines.push("");
+          lines.push(`[${i + 1}] ${h.time} \xB7 ${h.role === "user" ? "\u4E3B\u4EBA" : "\u52A9\u624B"} \xB7 \u4F1A\u8BDD\uFF1A${h.session_id}`);
+          lines.push(`\u6807\u9898\uFF1A${h.title}`);
+          lines.push(h.snippet);
+          lines.push(`\u770B\u4E0A\u4E0B\u6587\uFF1Amemory_session_read(session_id="${h.session_id}")`);
+        });
+        return [{ type: "text", text: lines.join("\n") }];
+      }
+    },
+    async execute(args, _exec) {
+      const a = args ?? {};
+      const query = typeof a.query === "string" ? a.query.trim() : "";
+      if (!query) throw new Error("\u67E5\u8BE2\u8BCD\u4E0D\u80FD\u4E3A\u7A7A");
+      const role = typeof a.role === "string" ? a.role : "all";
+      const limit = typeof a.limit === "number" ? a.limit : 8;
+      const syncNote = await syncBeforeTool(log);
+      const paths = sessionIndexPaths();
+      let rows;
+      const db = openSessionIndexDb(paths.db);
+      try {
+        rows = searchMessages(db, { query, role, limit });
+      } finally {
+        try {
+          db.close();
+        } catch {
+        }
+      }
+      const hits = rows.map((r) => ({
+        session_id: shortId(r.session_id) || r.key,
+        title: r.title || "\uFF08\u65E0\u6807\u9898\uFF09",
+        time: fmtTime(r.time),
+        role: r.role,
+        snippet: r.snippet
+      }));
+      const note = hits.length > 0 ? `${syncNote} \u547D\u4E2D ${hits.length} \u6761\u3002\u60F3\u770B\u67D0\u6761\u524D\u540E\u7684\u5B8C\u6574\u4E0A\u4E0B\u6587\uFF0C\u7528 memory_session_read \u4F20 session_id\uFF0C\u5FC5\u8981\u65F6\u8C03\u5927 limit\u3002` : `${syncNote} \u6CA1\u6709\u627E\u5230\u5305\u542B\u300C${query}\u300D\u7684\u6D88\u606F\u3002`;
+      return { note, hits };
+    },
+    presentCall(args) {
+      const q = args?.query;
+      return { card: "generic", title: `\u68C0\u7D22\u5386\u53F2\u4F1A\u8BDD\uFF1A${String(q ?? "")}`, kind: "read" };
+    }
+  };
+}
+function sessionReadTool(log) {
+  return {
+    name: "memory_session_read",
+    description: "\u8BFB\u53D6\u5386\u53F2\u4F1A\u8BDD\u7684\u539F\u6587\u6D88\u606F\uFF08\u81EA\u52A8\u589E\u91CF\u540C\u6B65\u7D22\u5F15\uFF09\u3002\u7528\u4F1A\u8BDD id \u524D\u7F00\u5B9A\u4F4D\uFF08\u4ECE memory_session_search \u7ED3\u679C\u91CC\u62FF\uFF09\uFF1B\u8FD4\u56DE\u4E3B\u4EBA\u548C\u52A9\u624B\u8BF4\u7684\u8BDD\uFF0C\u53EF\u6309\u89D2\u8272\u8FC7\u6EE4\u3001\u7528 offset/limit \u5206\u9875\u3002",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      required: ["session_id"],
+      properties: {
+        session_id: { type: "string", description: "\u4F1A\u8BDD id \u6216\u5176\u524D\u7F00\uFF08\u5E26\u4E0D\u5E26 session- \u524D\u7F00\u90FD\u884C\uFF09" },
+        role: { type: "string", enum: ["all", "user", "assistant"], default: "all", description: "all=\u5168\u90E8\uFF1Buser=\u53EA\u770B\u4E3B\u4EBA\uFF1Bassistant=\u53EA\u770B\u52A9\u624B" },
+        limit: { type: "integer", minimum: 1, maximum: 100, default: 20, description: "\u672C\u6B21\u6700\u591A\u8FD4\u56DE\u591A\u5C11\u6761\u6D88\u606F\uFF0C\u9ED8\u8BA4 20" },
+        offset: { type: "integer", minimum: 0, default: 0, description: "\u4ECE\u7B2C\u51E0\u6761\u5F00\u59CB\uFF080 \u8D77\uFF09\uFF0C\u7528\u4E8E\u7FFB\u9875" }
+      }
+    },
+    output: {
+      schema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["note", "found", "total", "session_id", "title", "cwd", "messages", "candidates"],
+        properties: {
+          note: { type: "string" },
+          found: { type: "boolean" },
+          total: { type: "integer" },
+          session_id: { type: "string" },
+          title: { type: "string" },
+          cwd: { type: "string" },
+          messages: {
+            type: "array",
+            items: {
+              type: "object",
+              additionalProperties: false,
+              required: ["role", "time", "text"],
+              properties: {
+                role: { type: "string", enum: ["user", "assistant"] },
+                time: { type: "string" },
+                text: { type: "string" }
+              }
+            }
+          },
+          candidates: {
+            type: "array",
+            items: {
+              type: "object",
+              additionalProperties: false,
+              required: ["session_id", "title", "time", "message_count"],
+              properties: {
+                session_id: { type: "string" },
+                title: { type: "string" },
+                time: { type: "string" },
+                message_count: { type: "integer" }
+              }
+            }
+          }
+        }
+      },
+      render: (_args, value) => {
+        const v = value;
+        const lines = [v.note];
+        if (!v.found) {
+          v.candidates.forEach((c, i) => {
+            lines.push(`${i + 1}. ${c.session_id} \xB7 ${c.time} \xB7 ${c.message_count} \u6761 \xB7 ${c.title}`);
+          });
+          return [{ type: "text", text: lines.join("\n") }];
+        }
+        lines.push(`\u4F1A\u8BDD\uFF1A${v.title}\uFF08${v.session_id}\uFF09`);
+        lines.push(`\u76EE\u5F55\uFF1A${v.cwd || "\u672A\u77E5"}`);
+        for (const m of v.messages) {
+          lines.push("");
+          lines.push(`[${m.role === "user" ? "\u4E3B\u4EBA" : "\u52A9\u624B"} \xB7 ${m.time}]`);
+          lines.push(m.text);
+        }
+        return [{ type: "text", text: lines.join("\n") }];
+      }
+    },
+    async execute(args, _exec) {
+      const a = args ?? {};
+      const ref = typeof a.session_id === "string" ? a.session_id.trim() : "";
+      if (!ref) throw new Error("session_id \u4E0D\u80FD\u4E3A\u7A7A");
+      const role = typeof a.role === "string" ? a.role : "all";
+      const limit = typeof a.limit === "number" ? a.limit : 20;
+      const offset = typeof a.offset === "number" ? a.offset : 0;
+      const syncNote = await syncBeforeTool(log);
+      const paths = sessionIndexPaths();
+      const db = openSessionIndexDb(paths.db);
+      try {
+        const { found, candidates } = resolveSession(db, ref);
+        const candidateOut = candidates.map((c) => ({
+          session_id: shortId(c.session_id) || c.key,
+          title: c.title || "\uFF08\u65E0\u6807\u9898\uFF09",
+          time: fmtTime(c.last_time || c.created_at),
+          message_count: Number(c.message_count)
+        }));
+        if (!found) {
+          return {
+            note: candidateOut.length > 0 ? `${syncNote} \u300C${ref}\u300D\u5339\u914D\u5230\u591A\u4E2A\u4F1A\u8BDD\uFF0C\u8BF7\u628A\u524D\u7F00\u5199\u957F\u4E00\u70B9\uFF08\u5019\u9009\u5217\u5728\u4E0B\u9762\uFF09\u3002` : `${syncNote} \u627E\u4E0D\u5230\u5339\u914D\u300C${ref}\u300D\u7684\u4F1A\u8BDD\u3002`,
+            found: false,
+            total: 0,
+            session_id: "",
+            title: "",
+            cwd: "",
+            messages: [],
+            candidates: candidateOut.slice(0, 10)
+          };
+        }
+        const { total, rows } = readMessages(db, found.key, { limit, offset, role });
+        const startAt = Math.max(0, Number(offset) || 0);
+        const note = rows.length > 0 ? `${syncNote} \u5171 ${total} \u6761\uFF0C\u672C\u6B21\u663E\u793A\u4ECE\u7B2C ${startAt + 1} \u6761\u5F00\u59CB\u7684 ${rows.length} \u6761\uFF08\u7528 offset=${startAt + rows.length} \u63A5\u7740\u7FFB\uFF09\u3002` : total === 0 ? `${syncNote} \u8FD9\u4E2A\u4F1A\u8BDD${role === "all" ? "" : "\u6309\u5F53\u524D\u89D2\u8272\u7B5B\u9009\u540E"}\u6CA1\u6709\u53EF\u663E\u793A\u7684\u6D88\u606F\u3002` : `${syncNote} \u5171 ${total} \u6761\uFF0Coffset=${startAt} \u5DF2\u8D85\u51FA\u8303\u56F4\u3002`;
+        return {
+          note,
+          found: true,
+          total,
+          session_id: shortId(found.session_id) || found.key,
+          title: found.title || "\uFF08\u65E0\u6807\u9898\uFF09",
+          cwd: found.cwd || "",
+          messages: rows.map((m) => ({
+            role: m.role,
+            time: fmtTime(m.time),
+            text: m.text
+          })),
+          candidates: []
+        };
+      } finally {
+        try {
+          db.close();
+        } catch {
+        }
+      }
+    },
+    presentCall(args) {
+      const sid = args?.session_id;
+      return { card: "generic", title: `\u67E5\u770B\u5386\u53F2\u4F1A\u8BDD\uFF1A${String(sid ?? "")}`, kind: "read" };
+    }
+  };
+}
+function registerSessionTools(register, log) {
+  register(sessionSearchTool(log));
+  register(sessionReadTool(log));
+}
+
 // src/auth-gate.ts
 function connectionAuthOf(ctx) {
   let connection;
@@ -4770,7 +5451,7 @@ function authGateLazy(ctx, handler, opts = {}) {
 }
 
 // src/dream-signal.ts
-import { existsSync as existsSync8 } from "node:fs";
+import { existsSync as existsSync9 } from "node:fs";
 var DREAM_SNAPSHOT_TTL_MS = 6e4;
 var dreamSnapshots = /* @__PURE__ */ new Map();
 function invalidateDreamSnapshot(workspace) {
@@ -4786,7 +5467,7 @@ function workspaceSnapshot(workspace, dir, now = Date.now()) {
   const hit = dreamSnapshots.get(key);
   if (hit !== void 0 && now - hit.at <= DREAM_SNAPSHOT_TTL_MS) return hit.rows;
   const rows = [];
-  if (existsSync8(memoryDbPath(workspace, dir))) {
+  if (existsSync9(memoryDbPath(workspace, dir))) {
     try {
       withTempDb(workspace, dir, (db) => {
         for (const w of db.listWindows()) {
@@ -4851,7 +5532,7 @@ function collectMemoryScopes(workspaces, dir = ".dsh-meow", now = Date.now()) {
       continue;
     }
     const fresh = [];
-    if (existsSync8(memoryDbPath(workspace, dir))) {
+    if (existsSync9(memoryDbPath(workspace, dir))) {
       try {
         withTempDb(workspace, dir, (db) => {
           for (const sc of db.listMemoryScopes()) {
@@ -4994,8 +5675,8 @@ var perfBoot = Date.now();
 var lastPerfLog = Date.now();
 function perf(msg) {
   try {
-    const file = join10(activeHomeDir(), "perf.log");
-    mkdirSync6(dirname6(file), { recursive: true });
+    const file = join11(activeHomeDir(), "perf.log");
+    mkdirSync7(dirname7(file), { recursive: true });
     appendFileSync3(file, `[${(/* @__PURE__ */ new Date()).toISOString()}] ${msg}
 `);
   } catch {
@@ -5019,8 +5700,8 @@ function sweepHomeLogs(dir = activeHomeDir(), now = Date.now()) {
   for (const name2 of HOME_LOGS) {
     if (!name2.endsWith(".log")) continue;
     try {
-      const file = join10(dir, name2);
-      if (statSync3(file).mtimeMs < cutoff) {
+      const file = join11(dir, name2);
+      if (statSync4(file).mtimeMs < cutoff) {
         unlinkSync(file);
         swept.push(name2);
       }
@@ -5029,9 +5710,9 @@ function sweepHomeLogs(dir = activeHomeDir(), now = Date.now()) {
   }
   let rotated = false;
   try {
-    const cur = join10(dir, "perf.log");
-    if (statSync3(cur).size > PERF_LOG_ROTATE_BYTES) {
-      renameSync6(cur, join10(dir, "perf.log.old"));
+    const cur = join11(dir, "perf.log");
+    if (statSync4(cur).size > PERF_LOG_ROTATE_BYTES) {
+      renameSync6(cur, join11(dir, "perf.log.old"));
       rotated = true;
     }
   } catch {
@@ -5364,8 +6045,8 @@ async function apply(ctx, config2) {
     return await applyInner(ctx, config2);
   } catch (e) {
     try {
-      const errFile = join10(activeHomeDir(), "apply-error.log");
-      mkdirSync6(dirname6(errFile), { recursive: true });
+      const errFile = join11(activeHomeDir(), "apply-error.log");
+      mkdirSync7(dirname7(errFile), { recursive: true });
       appendFileSync3(errFile, `[${(/* @__PURE__ */ new Date()).toISOString()}] ${e instanceof Error ? e.stack ?? e.message : String(e)}
 `);
     } catch {
@@ -5512,8 +6193,8 @@ async function applyInner(ctx, config2) {
             if (result instanceof Promise) {
               return result.catch((e) => {
                 try {
-                  const diagFile = join10(activeHomeDir(), "settings-diag.log");
-                  mkdirSync6(dirname6(diagFile), { recursive: true });
+                  const diagFile = join11(activeHomeDir(), "settings-diag.log");
+                  mkdirSync7(dirname7(diagFile), { recursive: true });
                   appendFileSync3(diagFile, `[${(/* @__PURE__ */ new Date()).toISOString()}] write(ns=${String(args[0])}) rejected: ${e instanceof Error ? `${e.message}
 ${e.stack ?? ""}` : String(e)}
 `);
@@ -5540,8 +6221,8 @@ ${e.stack ?? ""}` : String(e)}
               configRaw: o.options?.config ?? null
             };
           });
-          const diagFile2 = join10(activeHomeDir(), "settings-diag.log");
-          mkdirSync6(dirname6(diagFile2), { recursive: true });
+          const diagFile2 = join11(activeHomeDir(), "settings-diag.log");
+          mkdirSync7(dirname7(diagFile2), { recursive: true });
           appendFileSync3(diagFile2, `[${(/* @__PURE__ */ new Date()).toISOString()}] configEditor entries: ${JSON.stringify(rows)}
 `);
         }
@@ -5552,8 +6233,8 @@ ${e.stack ?? ""}` : String(e)}
           ce.edit = async function(entry, change) {
             const result = await origEdit(entry, change).catch((e) => {
               try {
-                const f = join10(activeHomeDir(), "settings-diag.log");
-                mkdirSync6(dirname6(f), { recursive: true });
+                const f = join11(activeHomeDir(), "settings-diag.log");
+                mkdirSync7(dirname7(f), { recursive: true });
                 appendFileSync3(f, `[${(/* @__PURE__ */ new Date()).toISOString()}] edit THREW ns=${String(entry?.options?.id)}: ${e instanceof Error ? `${e.message}
 ${String(e.stack).split("\n").slice(1, 4).join("\n")}` : String(e)}
 `);
@@ -5562,8 +6243,8 @@ ${String(e.stack).split("\n").slice(1, 4).join("\n")}` : String(e)}
               throw e;
             });
             try {
-              const f = join10(activeHomeDir(), "settings-diag.log");
-              mkdirSync6(dirname6(f), { recursive: true });
+              const f = join11(activeHomeDir(), "settings-diag.log");
+              mkdirSync7(dirname7(f), { recursive: true });
               appendFileSync3(f, `[${(/* @__PURE__ */ new Date()).toISOString()}] edit OK ns=${String(entry?.options?.id)}
 `);
             } catch {
@@ -5579,8 +6260,8 @@ ${String(e.stack).split("\n").slice(1, 4).join("\n")}` : String(e)}
           const dumpDescribe = () => {
             try {
               const view = svcAny.describe();
-              const diagFile = join10(activeHomeDir(), "settings-diag.log");
-              mkdirSync6(dirname6(diagFile), { recursive: true });
+              const diagFile = join11(activeHomeDir(), "settings-diag.log");
+              mkdirSync7(dirname7(diagFile), { recursive: true });
               const info = {
                 isArray: Array.isArray(view),
                 keys: view && typeof view === "object" && !Array.isArray(view) ? Object.keys(view) : null,
@@ -5609,7 +6290,7 @@ ${String(e.stack).split("\n").slice(1, 4).join("\n")}` : String(e)}
               }
             } catch (e) {
               try {
-                appendFileSync3(join10(activeHomeDir(), "settings-diag.log"), `describe dump err: ${String(e)}
+                appendFileSync3(join11(activeHomeDir(), "settings-diag.log"), `describe dump err: ${String(e)}
 `);
               } catch {
               }
@@ -5691,8 +6372,8 @@ ${String(e.stack).split("\n").slice(1, 4).join("\n")}` : String(e)}
     const msg = `meow-memory: \u8BBE\u7F6E\u547D\u540D\u7A7A\u95F4\u6CE8\u518C\u5931\u8D25\uFF08\u6807\u7B7E\u9875\u4E0D\u53EF\u7528\uFF0C\u914D\u7F6E\u8D70 patch \u5C42\uFF09\uFF1A${e instanceof Error ? e.stack ?? e.message : String(e)}`;
     ctx.logger.warn(msg);
     try {
-      const regErrFile = join10(activeHomeDir(), "settings-register-error.log");
-      mkdirSync6(dirname6(regErrFile), { recursive: true });
+      const regErrFile = join11(activeHomeDir(), "settings-register-error.log");
+      mkdirSync7(dirname7(regErrFile), { recursive: true });
       appendFileSync3(regErrFile, `[${(/* @__PURE__ */ new Date()).toISOString()}] ${msg}
 `);
     } catch {
@@ -5707,8 +6388,8 @@ ${String(e.stack).split("\n").slice(1, 4).join("\n")}` : String(e)}
           parent: entry.parent?.tree?.ctx?.fiber?.entry?.id ?? null,
           hasConfig: entry.fiber?.runtime !== void 0 && "Config" in entry.fiber.runtime
         }));
-        const diagFile = join10(activeHomeDir(), "settings-diag.log");
-        mkdirSync6(dirname6(diagFile), { recursive: true });
+        const diagFile = join11(activeHomeDir(), "settings-diag.log");
+        mkdirSync7(dirname7(diagFile), { recursive: true });
         appendFileSync3(diagFile, `[${(/* @__PURE__ */ new Date()).toISOString()}] configEditor entries: ${JSON.stringify(rows)}
 `);
       } catch {
@@ -5727,8 +6408,8 @@ ${String(e.stack).split("\n").slice(1, 4).join("\n")}` : String(e)}
         if (result instanceof Promise) {
           return result.catch((e) => {
             try {
-              const diagFile = join10(activeHomeDir(), "settings-diag.log");
-              mkdirSync6(dirname6(diagFile), { recursive: true });
+              const diagFile = join11(activeHomeDir(), "settings-diag.log");
+              mkdirSync7(dirname7(diagFile), { recursive: true });
               appendFileSync3(diagFile, `[${(/* @__PURE__ */ new Date()).toISOString()}] write(ns=${String(args[0])}) rejected: ${e instanceof Error ? `${e.message}
 ${e.stack ?? ""}` : String(e)}
 `);
@@ -5760,7 +6441,7 @@ ${e.stack ?? ""}` : String(e)}
   const workspaceDisabled = (ws) => workspaceDisabledMatch(readLiveConfig().disabledWorkspaces, ws);
   const memoryReadOff = (ws, sid) => {
     if (workspaceDisabled(ws)) return true;
-    if (!existsSync9(memoryDbPath(ws, resolved.projectDir))) return false;
+    if (!existsSync10(memoryDbPath(ws, resolved.projectDir))) return false;
     try {
       return getDb(ws, resolved.projectDir).getMemoryScope(sid).inject;
     } catch {
@@ -5795,13 +6476,13 @@ ${e.stack ?? ""}` : String(e)}
     refuseRead: (ws, sid) => {
       if (workspaceDisabled(ws)) return "\u8BB0\u5FC6\u5BF9\u8BE5\u5DE5\u4F5C\u533A\u5DF2\u505C\u7528\uFF08disabledWorkspaces \u540D\u5355\uFF09\uFF1Amemory \u5DE5\u5177\u4E0D\u53EF\u7528\uFF0C\u8BF7\u66F4\u6362\u5DE5\u4F5C\u533A\u6216\u8C03\u6574\u914D\u7F6E\u3002";
       if (isUntrustedMemoryWorkspace(ws)) return "\u6B64\u5DE5\u4F5C\u533A\u81EA\u5E26\u672A\u4FE1\u4EFB\u7684\u5916\u90E8\u8BB0\u5FC6\u5E93\uFF08.dsh-meow \u975E\u672C\u673A\u521B\u5EFA\uFF0C#64\uFF09\uFF1Amemory \u5DE5\u5177\u5DF2\u6682\u505C\u3002\u786E\u8BA4\u8FD9\u662F\u81EA\u5DF1\u7684\u9879\u76EE\uFF0C\u8BF7\u8BA9\u7528\u6237\u6267\u884C /meow-trust \u6062\u590D\u3002";
-      if (sid === null || !existsSync9(memoryDbPath(ws, resolved.projectDir))) return null;
+      if (sid === null || !existsSync10(memoryDbPath(ws, resolved.projectDir))) return null;
       return getDb(ws, resolved.projectDir).getMemoryScope(sid).inject ? "\u6B64\u7A97\u53E3\u5DF2\u505C\u6B62\u8BFB\u5165\u8BB0\u5FC6\uFF08\u8BB0\u5FC6\u53C2\u4E0E\u5F00\u5173\uFF09\uFF1A\u6CE8\u5165\u4E0E\u68C0\u7D22\u5747\u5DF2\u5173\u95ED\u3002" : null;
     },
     refuseWrite: (ws, sid) => {
       if (workspaceDisabled(ws)) return "\u8BB0\u5FC6\u5BF9\u8BE5\u5DE5\u4F5C\u533A\u5DF2\u505C\u7528\uFF08disabledWorkspaces \u540D\u5355\uFF09\uFF1A\u5199\u5165\u88AB\u62D2\u7EDD\u3002";
       if (isUntrustedMemoryWorkspace(ws)) return "\u6B64\u5DE5\u4F5C\u533A\u81EA\u5E26\u672A\u4FE1\u4EFB\u7684\u5916\u90E8\u8BB0\u5FC6\u5E93\uFF08.dsh-meow \u975E\u672C\u673A\u521B\u5EFA\uFF0C#64\uFF09\uFF1A\u5199\u5165\u88AB\u62D2\u7EDD\u3002\u786E\u8BA4\u8FD9\u662F\u81EA\u5DF1\u7684\u9879\u76EE\uFF0C\u8BF7\u8BA9\u7528\u6237\u6267\u884C /meow-trust \u6062\u590D\u3002";
-      if (sid === null || !existsSync9(memoryDbPath(ws, resolved.projectDir))) return null;
+      if (sid === null || !existsSync10(memoryDbPath(ws, resolved.projectDir))) return null;
       if (isPluginTurn.get(sid) === true) return null;
       return getDb(ws, resolved.projectDir).getMemoryScope(sid).write ? "\u6B64\u7A97\u53E3\u5DF2\u505C\u6B62\u5199\u5165\u8BB0\u5FC6\uFF08\u8BB0\u5FC6\u53C2\u4E0E\u5F00\u5173\uFF09\u3002" : null;
     }
@@ -5822,6 +6503,15 @@ ${e.stack ?? ""}` : String(e)}
     const dispose = registerTool(t);
     if (typeof dispose === "function") toolDisposers.push(dispose);
   }, resolved.projectDir, { privacy: resolved.privacy.enabled });
+  registerSessionTools((t) => {
+    const dispose = registerTool(t);
+    if (typeof dispose === "function") toolDisposers.push(dispose);
+  }, (message) => ctx.logger.warn(`[meow-memory] ${message}`));
+  const stopSessionIndexSync = startSessionIndexAutoSync({
+    log: (message) => ctx.logger.info(message),
+    intervalMs: 5 * 6e4
+  });
+  ctx.effect(() => stopSessionIndexSync);
   const broadcast = new DreamStateBroadcast(ctx.logger, (sid) => windowIndex.get(sid));
   const signalDreamState = (sessionId, state) => {
     broadcast.broadcast(sessionId, state);
@@ -5840,7 +6530,7 @@ ${e.stack ?? ""}` : String(e)}
   if (toolRegFailures.length > 0) {
     ctx.logger.error(`[meow-memory] ${toolRegFailures.length} \u4E2A\u5DE5\u5177\u6CE8\u518C\u5931\u8D25\uFF08\u591A\u4E3A\u522B\u7684\u63D2\u4EF6\u5360\u7528\u540C\u540D\u5168\u5C40\u5DE5\u5177\uFF0C\u6216\u672C\u63D2\u4EF6\u88AB\u88C5\u4E86\u591A\u4EFD\uFF09\uFF1A${toolRegFailures.join("\uFF1B")}\u3002\u8BB0\u5FC6\u6CE8\u5165/\u68C0\u7D22/\u53CD\u601D/dream \u4E0D\u53D7\u5F71\u54CD\uFF1B\u8BF7\u505C\u7528\u91CD\u590D\u63D2\u4EF6\u6216\u8C03\u6574\u914D\u7F6E\u540E\u91CD\u542F\u3002`);
   } else {
-    ctx.logger.info("meow-memory: memory_remember/search/read/update + memory_dream registered");
+    ctx.logger.info("meow-memory: memory_remember/search/read/update + memory_session_search/read + memory_dream registered");
   }
   let guideRegistered = false;
   let guideTimer = 0;
@@ -5930,14 +6620,14 @@ ${e.stack ?? ""}` : String(e)}
       if (t === "turn/end" && event.data?.reason?.kind === "error") {
         const pluginTurn = isPluginTurn.get(sid) === true;
         const nakedTurn = turnHadMessage.get(sid) === false;
-        if ((pluginTurn || nakedTurn) && typeof cwd === "string" && existsSync9(memoryDbPath(cwd, resolved.projectDir))) {
+        if ((pluginTurn || nakedTurn) && typeof cwd === "string" && existsSync10(memoryDbPath(cwd, resolved.projectDir))) {
           const errCode = String(event.data?.reason?.error?.code ?? "");
           const errMsg = String(event.data?.reason?.error?.message ?? "");
           const cwFail = isContextWindowError(errCode, errMsg);
           if (errCode === "TRANSPORT" || !cwFail && /transport|network|connection|ECONN/i.test(errMsg)) {
             try {
               getDb(cwd, resolved.projectDir).releaseDream(sid);
-              appendFileSync3(join10(cwd, resolved.projectDir, "dream-debug.log"), `[${(/* @__PURE__ */ new Date()).toISOString()}] dream transport-fail sid=${shortSessionId(sid)} -> released (not counted, #106)
+              appendFileSync3(join11(cwd, resolved.projectDir, "dream-debug.log"), `[${(/* @__PURE__ */ new Date()).toISOString()}] dream transport-fail sid=${shortSessionId(sid)} -> released (not counted, #106)
 `);
             } catch {
             }
@@ -5946,7 +6636,7 @@ ${e.stack ?? ""}` : String(e)}
             const restored = restoreMainModelFor(sid);
             const outcome = handleMemoryTurnFailure(getDb(cwd, resolved.projectDir), sid, cwd, resolved.projectDir);
             try {
-              appendFileSync3(join10(cwd, resolved.projectDir, "dream-debug.log"), `[${(/* @__PURE__ */ new Date()).toISOString()}] dream context-window-fail sid=${shortSessionId(sid)} restored=${restored} outcome=${outcome} (#118)
+              appendFileSync3(join11(cwd, resolved.projectDir, "dream-debug.log"), `[${(/* @__PURE__ */ new Date()).toISOString()}] dream context-window-fail sid=${shortSessionId(sid)} restored=${restored} outcome=${outcome} (#118)
 `);
             } catch {
             }
@@ -5996,7 +6686,7 @@ ${e.stack ?? ""}` : String(e)}
           }
           try {
             appendFileSync3(
-              join10(capWs, resolved.projectDir, "dream-debug.log"),
+              join11(capWs, resolved.projectDir, "dream-debug.log"),
               `[${(/* @__PURE__ */ new Date()).toISOString()}] dream step-cap abort sid=${shortSessionId(capSid)} steps=${PLUGIN_TURN_STEP_CAP}+${PLUGIN_TURN_STEP_CAP_GRACE} outcome=${outcome} (#120)
 `
             );
@@ -6013,7 +6703,7 @@ ${e.stack ?? ""}` : String(e)}
       try {
         if (typeof capWs === "string" && capWs.length > 0) {
           appendFileSync3(
-            join10(capWs, resolved.projectDir, "dream-debug.log"),
+            join11(capWs, resolved.projectDir, "dream-debug.log"),
             `[${(/* @__PURE__ */ new Date()).toISOString()}] dream step-cap steer sid=${shortSessionId(capSid)} step=${PLUGIN_TURN_STEP_CAP + 1}
 `
           );
@@ -6048,7 +6738,7 @@ ${e.stack ?? ""}` : String(e)}
     const ws = workspaceOfAgent(agent);
     const userMsgs = decision.messages.filter((m) => m.source?.kind === "user");
     if (userMsgs.length === 0) return decision;
-    if (ws !== null && isUntrustedMemoryWorkspace(ws) && existsSync9(join10(ws, resolved.projectDir))) {
+    if (ws !== null && isUntrustedMemoryWorkspace(ws) && existsSync10(join11(ws, resolved.projectDir))) {
       if (!hasExternalNoticeShown(ws)) {
         markExternalNoticeShown(ws);
         try {
@@ -6089,7 +6779,7 @@ ${e.stack ?? ""}` : String(e)}
       }
       if (ws) {
         try {
-          appendFileSync3(join10(ws, resolved.projectDir, "dream-debug.log"), `[${(/* @__PURE__ */ new Date()).toISOString()}] pre-step first pid=${process.pid} sid=${shortSessionId(sid)} priorUser=${priorUser} userMsgs=${userMsgs.length}
+          appendFileSync3(join11(ws, resolved.projectDir, "dream-debug.log"), `[${(/* @__PURE__ */ new Date()).toISOString()}] pre-step first pid=${process.pid} sid=${shortSessionId(sid)} priorUser=${priorUser} userMsgs=${userMsgs.length}
 `);
         } catch {
         }
@@ -6098,7 +6788,7 @@ ${e.stack ?? ""}` : String(e)}
         if (ws) {
           const firstUser = userMsgs[0];
           const db = getDb(ws, resolved.projectDir);
-          if (resolved.autoMigrate && existsSync9(join10(ws, resolved.projectDir, "PROJECT.md"))) {
+          if (resolved.autoMigrate && existsSync10(join11(ws, resolved.projectDir, "PROJECT.md"))) {
             const n = migrateLegacy(db, ws, resolved.projectDir);
             if (n !== null) ctx.logger.info(`meow-memory: migrated legacy PROJECT.md \u2192 SQLite (${n} entries)`);
           }
@@ -6119,7 +6809,7 @@ ${e.stack ?? ""}` : String(e)}
           if (getDb(ws, resolved.projectDir).isFresh() && !readSeen(ws, sid, resolved.projectDir).has(FIRST_CREATE_NOTICE_SEEN_ID)) {
             const firstUser2 = userMsgs[0];
             markAccessed(ws, sid, [FIRST_CREATE_NOTICE_SEEN_ID], resolved.projectDir);
-            const notice = resolveSlotText("first-create-notice", { dbPath: join10(ws, resolved.projectDir, "memory.db"), homePath: homedir4() });
+            const notice = resolveSlotText("first-create-notice", { dbPath: join11(ws, resolved.projectDir, "memory.db"), homePath: homedir5() });
             const rewritten = [...decision.messages];
             rewritten.splice(rewritten.indexOf(firstUser2), 0, createMemoryNoticeMessage(notice));
             ctx.logger.info("meow-memory: first-create notice injected (fresh memory.db)");
@@ -6136,7 +6826,7 @@ ${e.stack ?? ""}` : String(e)}
         const lastUser = [...decision.messages].reverse().find((m) => m.source?.kind === "user");
         if (lastUser !== void 0) {
           markAccessed(ws, sid, [WELCOME_GUIDE_SEEN_ID], resolved.projectDir);
-          const guide = resolveSlotText("welcome-guide", { homePath: homedir4() });
+          const guide = resolveSlotText("welcome-guide", { homePath: homedir5() });
           const rewritten = [...decision.messages];
           rewritten.splice(rewritten.indexOf(lastUser), 0, createMemoryNoticeMessage(guide));
           ctx.logger.info("meow-memory: first-run lang guide injected as independent notice (promptLang unset)");
@@ -6155,7 +6845,7 @@ ${e.stack ?? ""}` : String(e)}
           titleMax: resolved.titleMax
         }, resolved.projectDir);
         try {
-          appendFileSync3(join10(ws, resolved.projectDir, "dream-debug.log"), `[${(/* @__PURE__ */ new Date()).toISOString()}] hit-chain pid=${process.pid} sid=${shortSessionId(sid)} textLen=${text.length} hit=${hit === null ? "null" : "yes"}
+          appendFileSync3(join11(ws, resolved.projectDir, "dream-debug.log"), `[${(/* @__PURE__ */ new Date()).toISOString()}] hit-chain pid=${process.pid} sid=${shortSessionId(sid)} textLen=${text.length} hit=${hit === null ? "null" : "yes"}
 `);
         } catch {
         }
@@ -6208,7 +6898,7 @@ ${e.stack ?? ""}` : String(e)}
     const wsTs = workspaceOfAgent(agent);
     if (wsTs) {
       try {
-        appendFileSync3(join10(wsTs, resolved.projectDir, "dream-debug.log"), `[${(/* @__PURE__ */ new Date()).toISOString()}] turn-stopping pid=${process.pid} sid=${shortSessionId(sidTs)} reason=${endReason ?? "none"} wasDream=${dreamTurn}
+        appendFileSync3(join11(wsTs, resolved.projectDir, "dream-debug.log"), `[${(/* @__PURE__ */ new Date()).toISOString()}] turn-stopping pid=${process.pid} sid=${shortSessionId(sidTs)} reason=${endReason ?? "none"} wasDream=${dreamTurn}
 `);
       } catch {
       }
@@ -6238,7 +6928,7 @@ ${e.stack ?? ""}` : String(e)}
     }
     if (wsTs !== null) {
       try {
-        if (isUntrustedMemoryWorkspace(wsTs) || workspaceDisabled(wsTs) || existsSync9(memoryDbPath(wsTs, resolved.projectDir)) && getDb(wsTs, resolved.projectDir).getMemoryScope(sidTs).dream) return;
+        if (isUntrustedMemoryWorkspace(wsTs) || workspaceDisabled(wsTs) || existsSync10(memoryDbPath(wsTs, resolved.projectDir)) && getDb(wsTs, resolved.projectDir).getMemoryScope(sidTs).dream) return;
       } catch {
       }
     }
@@ -6545,6 +7235,7 @@ ${e.stack ?? ""}` : String(e)}
   ctx.effect(() => drainLifecycleDisposers);
   ctx.on("dispose", () => {
     drainLifecycleDisposers();
+    stopSessionIndexSync();
     clearTimeout(routeTimer);
     clearTimeout(commandTimer);
     stopDream();
@@ -6613,10 +7304,10 @@ async function resolveWorkspaceForSession(ctx, sessionId) {
   return null;
 }
 var windowIndex = /* @__PURE__ */ new Map();
-function loadWindowIndex(dir = ".dsh-meow", indexFile = join10(activeHomeDir(), "window-index.json")) {
+function loadWindowIndex(dir = ".dsh-meow", indexFile = join11(activeHomeDir(), "window-index.json")) {
   const workspaces = /* @__PURE__ */ new Set();
   try {
-    const merged = JSON.parse(readFileSync8(indexFile, "utf8"));
+    const merged = JSON.parse(readFileSync9(indexFile, "utf8"));
     for (const [sid, ws] of Object.entries(merged)) {
       if (typeof ws === "string" && ws.length > 0) {
         windowIndex.set(sid, ws);
@@ -6626,7 +7317,7 @@ function loadWindowIndex(dir = ".dsh-meow", indexFile = join10(activeHomeDir(), 
   } catch {
   }
   for (const ws of workspaces) {
-    if (!existsSync9(ws) || !existsSync9(memoryDbPath(ws, dir))) continue;
+    if (!existsSync10(ws) || !existsSync10(memoryDbPath(ws, dir))) continue;
     try {
       withTempDb(ws, dir, (db) => {
         for (const w of db.listWindows()) {
@@ -6638,12 +7329,12 @@ function loadWindowIndex(dir = ".dsh-meow", indexFile = join10(activeHomeDir(), 
   }
 }
 function persistWindowIndex() {
-  const indexFile = join10(activeHomeDir(), "window-index.json");
+  const indexFile = join11(activeHomeDir(), "window-index.json");
   try {
-    mkdirSync6(dirname6(indexFile), { recursive: true });
+    mkdirSync7(dirname7(indexFile), { recursive: true });
     let merged = {};
     try {
-      merged = JSON.parse(readFileSync8(indexFile, "utf8"));
+      merged = JSON.parse(readFileSync9(indexFile, "utf8"));
     } catch {
     }
     for (const [sid, ws] of windowIndex) merged[sid] = ws;
@@ -6667,6 +7358,7 @@ export {
   LEVELS,
   MAX_REINJECT_PROJECTS,
   MAX_REINJECT_WRITTEN,
+  MAX_TEXT,
   MemoryDb,
   PLUGIN_SOURCE,
   PROJECT_SUBCATEGORIES,
@@ -6682,6 +7374,7 @@ export {
   applyLiveConfig,
   authGate,
   authGateLazy,
+  autoSyncSessionIndex,
   backupMemoryDb,
   buildDreamMessage,
   buildHitInjection,
@@ -6710,6 +7403,7 @@ export {
   getDb,
   getMemoryGuide,
   getPromptLang,
+  getSessionIndexStats,
   globalProjectMarker,
   handleMemoryTurnFailure,
   hasExternalNoticeShown,
@@ -6747,11 +7441,13 @@ export {
   noteActivity,
   openDbCount,
   parseModelSpec,
+  parseSession,
   pluginRootDir,
   projectCovers,
   projectLabel,
   projectList,
   readInjected,
+  readMessages,
   readProjectQueried,
   readSeen,
   readWritten,
@@ -6759,27 +7455,33 @@ export {
   recoverInterruptedDream,
   registerCreatedWorkspace,
   registerMemoryTools,
+  registerSessionTools,
   relativeTime,
   releaseSeen,
   resolveHomeDir,
+  resolveSession,
   resolveSlotText,
   resumeAndDream,
   scanTurn,
   search,
+  searchMessages,
   seedTrustedWorkspaces,
   sendMemoryTurn,
   sessionEventsOf,
+  sessionIndexPaths,
   sessionsFile,
   setActiveHomeDir,
   setCurrentProject,
   setMemoryToolGate,
   setMemoryTurnEnqueuedHookForTest,
   setPromptLang,
+  startSessionIndexAutoSync,
   startWindowDream,
   stemEn,
   sweepHomeLogs,
   sweepIdleDbs,
   switchHomeDir,
+  syncSessionIndex,
   tokenize,
   topicDrift,
   trustCommandDefinition,

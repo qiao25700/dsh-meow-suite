@@ -16,7 +16,11 @@ everything listed under [What this fork adds](#what-this-fork-adds) is new.
 - **Per-message keyword hits** — every incoming message is scored against stored `keywords`; the best matches are
   injected with a tight character budget.
 - **Tools** — `memory_remember`, `memory_search`, `memory_project`, `memory_read`, `memory_update`,
-  `memory_find_similar`, `memory_dream`.
+  `memory_find_similar`, `memory_dream`, plus `memory_session_search` / `memory_session_read` for searching the
+  raw text of past conversations (full-text index under `$DSH_HOME/data/session-index.sqlite`, synced
+  incrementally at startup, every 5 minutes, and before each search; source session files are only read).
+- **Cross-session history search** — the session index only stores real user/assistant text (no reasoning,
+  tool output or plugin-injected context), is local-only, and can always be rebuilt from `$DSH_HOME/sessions`.
 - **Dream consolidation** — idle windows are consolidated into atomic memories, topics and project summaries, with
   peak-hour suppression and lease-based recovery after interruptions.
 - **Cache-friendly prompt layout** — the system prompt stays static; dynamic re-injection goes into user messages.

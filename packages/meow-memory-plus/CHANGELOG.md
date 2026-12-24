@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.2
+
+### Cross-session history
+
+- Added a read-only session index (`src/session-index.ts`): scans `$DSH_HOME/sessions` session files
+  and indexes only real user/assistant text into `$DSH_HOME/data/session-index.sqlite` (SQLite FTS5
+  trigram), sharing the schema/database with `bin/session-index.mjs`.
+- Two tools registered by the existing plugin: `memory_session_search` (keyword full-text search,
+  optional role filter) and `memory_session_read` (read an indexed session by id prefix, paged).
+- Sync is automatic: an incremental sync is kicked off right after startup and repeated every
+  5 minutes; both tools also refresh the index before querying (5 s throttle). No manual sync is
+  required after new sessions are created. Incremental sync skips unchanged files by size + mtime.
+- Safety: source session files are only read; a missing/unreadable sessions root keeps the old
+  index instead of deleting rows. Timers are cleaned through `ctx.effect` and `dispose`.
+- Tests: `tests/session-index.test.mjs` covers filtering, incremental sync/removal, search
+  (FTS + short-term LIKE fallback), read/pagination, the missing-root guard and tool execution.
+
 ## 0.1.1
 
 ### Writes
